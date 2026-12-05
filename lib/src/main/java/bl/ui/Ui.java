@@ -11,6 +11,7 @@ import java.util.Map;
 import bl.mc.RuntimeMappings;
 import bl.render.BitmapFont;
 import bl.render.GuiRecord;
+import bl.render.IconCatalog;
 
 /**
  * Reflection bridge for the vanilla drawing surface.
@@ -113,6 +114,22 @@ final class Ui {
         } else {
             invoke(plainText, graphics, font, value, x, y, color, false);
         }
+    }
+
+    /**
+     * Draws a registry icon. The overlay can upload its pixels directly; without
+     * the overlay, the vanilla surface only gets the icon's average colour, which
+     * keeps the picker readable in fallback mode.
+     */
+    void icon(Object graphics, String kind, String id, int x, int y, int size) {
+        if (size <= 0) {
+            return;
+        }
+        if (recording) {
+            GuiRecord.get().icon(kind + ":" + id, IconCatalog.icon(kind, id), x, y, size);
+            return;
+        }
+        fill(graphics, x, y, x + size, y + size, IconCatalog.averageColor(kind, id));
     }
 
     void textCentered(Object graphics, String value, int centerX, int y, int color) {

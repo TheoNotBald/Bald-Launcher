@@ -3,6 +3,8 @@ package bl.mc;
 import java.util.ArrayList;
 import java.util.List;
 
+import bl.render.IconCatalog;
+
 public final class Worlds {
 
     private Worlds() {
@@ -37,9 +39,15 @@ public final class Worlds {
     }
 
     public static double distanceSquared(Object from, Object to) {
-        double dx = coordinate(to, "getX", "x") - coordinate(from, "getX", "x");
-        double dy = coordinate(to, "getY", "y") - coordinate(from, "getY", "y");
-        double dz = coordinate(to, "getZ", "z") - coordinate(from, "getZ", "z");
+        return distanceSquaredFrom(coordinate(from, "getX", "x"),
+                coordinate(from, "getY", "y"), coordinate(from, "getZ", "z"), to);
+    }
+
+    /** Squared distance when the observer position is already cached for the frame. */
+    public static double distanceSquaredFrom(double x, double y, double z, Object to) {
+        double dx = coordinate(to, "getX", "x") - x;
+        double dy = coordinate(to, "getY", "y") - y;
+        double dz = coordinate(to, "getZ", "z") - z;
         return dx * dx + dy * dy + dz * dz;
     }
 
@@ -90,6 +98,20 @@ public final class Worlds {
 
     public static boolean isPlayer(Object entity) {
         return Types.isInstanceOf(entity, "net/minecraft/world/entity/player/Player");
+    }
+
+    /** Registry id of an entity's type, used by the ESP target picker. */
+    public static String entityTypeId(Object entity) {
+        if (entity == null) {
+            return null;
+        }
+        Object type = Reflect.call(entity, "getType");
+        return type == null ? null : IconCatalog.idOf(IconCatalog.ENTITY, type);
+    }
+
+    public static boolean isSpectator(Object entity) {
+        Object value = Reflect.call(entity, "isSpectator");
+        return value instanceof Boolean spectator && spectator;
     }
 
     public static boolean isMob(Object entity) {

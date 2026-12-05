@@ -40,14 +40,21 @@ public final class RenderLevelHook implements ClassHook {
     }
 
     /**
-     * Finds the local slots of the render tick counter, camera, position matrix
-     * and projection matrix, so the ESP renderer can reuse the exact matrices
-     * and partial tick the frame is rendered with.
+     * Finds the local slots of the render tick counter, camera, model-view
+     * matrix and projection matrix, so the ESP renderer can reuse the exact
+     * matrices and partial tick the frame is rendered with.
+     *
+     * <p>1.21.11 renders with three matrices in this order:
+     * {@code modelViewMatrix}, {@code projectionMatrix} and
+     * {@code projectionMatrixForCulling}. The culling matrix is already
+     * {@code projection * modelView}, so using it as the projection applied the
+     * camera transform twice and put every box in the wrong place except at one
+     * camera position and angle. The second matrix is the real projection.</p>
      *
      * <p>Names differ between the official and intermediary namespaces, so the
      * arguments are identified by position: the camera is the argument right
-     * before the position matrix, the tick counter is the argument two before
-     * that (a boolean sits in between).</p>
+     * before the first matrix, the tick counter is the argument two before that
+     * (a boolean sits in between).</p>
      */
     private int[] resolve(MethodNode method) {
         Type[] arguments = Type.getArgumentTypes(method.desc);
@@ -77,7 +84,7 @@ public final class RenderLevelHook implements ClassHook {
                 slots[tickIndex],
                 slots[cameraIndex],
                 slots[firstMatrix],
-                slots[matrixIndices.get(2)],
+                slots[matrixIndices.get(1)],
         };
     }
 }

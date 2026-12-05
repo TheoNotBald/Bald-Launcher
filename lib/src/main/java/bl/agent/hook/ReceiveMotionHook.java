@@ -1,5 +1,7 @@
 package bl.agent.hook;
 
+import bl.AgentLog;
+
 import java.util.List;
 
 import org.objectweb.asm.Opcodes;
@@ -18,7 +20,7 @@ public final class ReceiveMotionHook implements ClassHook {
     public void apply(ClassNode node) {
         List<MethodNode> handlers = Hooks.findByDescriptor(node, Descriptors.CLIENT_SET_ENTITY_MOTION);
         if (handlers.isEmpty()) {
-            System.out.println("[Bald Agent] incoming velocity hook skipped: no velocity handler in "
+            AgentLog.info("[Bald Agent] incoming velocity hook skipped: no velocity handler in "
                     + node.name);
             return;
         }

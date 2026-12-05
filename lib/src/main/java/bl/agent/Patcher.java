@@ -1,5 +1,7 @@
 package bl.agent;
 
+import bl.AgentLog;
+
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -74,8 +76,8 @@ public final class Patcher implements ClassFileTransformer {
         try {
             initializeAgentInGameLoader(loader, runtimeNamespace);
         } catch (Throwable error) {
-            System.err.println("[Bald Agent] Could not initialize agent in the game classloader");
-            error.printStackTrace(System.err);
+            AgentLog.error("[Bald Agent] Could not initialize agent in the game classloader");
+            AgentLog.printStackTrace(error);
             return null;
         }
         boolean keyboardHook = hook instanceof KeyboardHook;
@@ -86,11 +88,17 @@ public final class Patcher implements ClassFileTransformer {
         boolean attackHook = hook instanceof AttackHook;
         boolean criticalAttackHook = hook instanceof CriticalAttackHook;
         if (Boolean.getBoolean("lib.debug")) {
-            System.out.println("lib: " + className.replace('/', '.'));
+            AgentLog.info("lib: " + className.replace('/', '.'));
         }
         try {
             ClassNode node = new ClassNode();
-            new ClassReader(bytes).accept(node, ClassReader.EXPAND_FRAMES);
+            // Frames stay in their compressed form on purpose: the hooks insert
+            // an F_SAME FrameNode for each new jump target, and ASM only writes
+            // those deltas correctly against a compressed frame stream. Reading
+            // with EXPAND_FRAMES mixes encodings and produces a StackMapTable
+            // whose offsets miss the instruction boundaries, which the JVM
+            // rejects with a VerifyError while the game is still starting.
+            new ClassReader(bytes).accept(node, 0);
             int matchedMethods = 0;
             if (keyboardHook) {
                 for (MethodNode method : node.methods) {
@@ -103,7 +111,7 @@ public final class Patcher implements ClassFileTransformer {
                     }
 
                 }
-                System.out.println("[Bald Agent] KeyboardHandler loaded as " + className
+                AgentLog.info("[Bald Agent] KeyboardHandler loaded as " + className
                         + "; matched key methods: " + matchedMethods);
             }
             int appliedHooks = 0;
@@ -116,38 +124,38 @@ public final class Patcher implements ClassFileTransformer {
                     // One stale descriptor must not cost the other hooks on the
                     // same class: Minecraft puts several handlers side by side.
                     hookFailure = true;
-                    System.err.println("[Bald Agent] " + matchingHook.getClass().getSimpleName()
+                    AgentLog.error("[Bald Agent] " + matchingHook.getClass().getSimpleName()
                             + " hook transformation failed for " + className + ": " + failure);
                     if (Boolean.getBoolean("lib.debug")) {
-                        failure.printStackTrace(System.err);
+                        AgentLog.printStackTrace(failure);
                     }
                 }
             }
             if (matchingHooks.size() > 1) {
-                System.out.println("[Bald Agent] Applied " + appliedHooks + " of "
+                AgentLog.info("[Bald Agent] Applied " + appliedHooks + " of "
                         + matchingHooks.size() + " hooks to " + className);
             }
             if (!hookFailure) {
             if (keyboardHook) {
-                System.out.println("[Bald Agent] Keyboard hook applied to " + matchedMethods + " method(s)");
+                AgentLog.info("[Bald Agent] Keyboard hook applied to " + matchedMethods + " method(s)");
             }
             if (renderLevelHook) {
-                System.out.println("[Bald Agent] LevelRenderer render hook applied");
+                AgentLog.info("[Bald Agent] LevelRenderer render hook applied");
             }
             if (sendPositionHook) {
-                System.out.println("[Bald Agent] LocalPlayer send-position hook applied");
+                AgentLog.info("[Bald Agent] LocalPlayer send-position hook applied");
             }
             if (tickHook) {
-                System.out.println("[Bald Agent] Minecraft client tick hook applied");
+                AgentLog.info("[Bald Agent] Minecraft client tick hook applied");
             }
             if (motionHook) {
-                System.out.println("[Bald Agent] incoming velocity hook applied");
+                AgentLog.info("[Bald Agent] incoming velocity hook applied");
             }
             if (attackHook) {
-                System.out.println("[Bald Agent] player attack hook applied");
+                AgentLog.info("[Bald Agent] player attack hook applied");
             }
             if (criticalAttackHook) {
-                System.out.println("[Bald Agent] game-mode attack hook applied");
+                AgentLog.info("[Bald Agent] game-mode attack hook applied");
             }
             }
             ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
@@ -162,8 +170,8 @@ public final class Patcher implements ClassFileTransformer {
                     : attackHook ? "player attack"
                     : criticalAttackHook ? "game-mode attack"
                     : hook.getClass().getSimpleName();
-            System.err.println("[Bald Agent] " + hookName + " hook transformation failed for " + className);
-            t.printStackTrace(System.err);
+            AgentLog.error("[Bald Agent] " + hookName + " hook transformation failed for " + className);
+            AgentLog.printStackTrace(t);
             return null;
         }
     }
@@ -180,7 +188,7 @@ public final class Patcher implements ClassFileTransformer {
         addCodeSource.setAccessible(true);
         addCodeSource.invoke(delegate, agentJar);
         exposedLoader = loader;
-        System.out.println("[Bald Agent] Added agent code source to " + loader.getClass().getName());
+        AgentLog.info("[Bald Agent] Added agent code source to " + loader.getClass().getName());
     }
 
     private synchronized void initializeAgentInGameLoader(ClassLoader loader, int runtimeNamespace)
@@ -197,7 +205,7 @@ public final class Patcher implements ClassFileTransformer {
         Class<?> mappings = (Class<?>) loadIntoTarget.invoke(delegate, "bl.mc.RuntimeMappings");
         mappings.getMethod("configure", int.class, ClassLoader.class).invoke(null, runtimeNamespace, loader);
         configuredLoader = loader;
-        System.out.println("[Bald Agent] Configured runtime mappings in the game classloader");
+        AgentLog.info("[Bald Agent] Configured runtime mappings in the game classloader");
     }
 
     private Object gameDelegate(ClassLoader loader) throws ReflectiveOperationException {

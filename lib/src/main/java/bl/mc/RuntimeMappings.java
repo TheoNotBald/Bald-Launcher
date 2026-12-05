@@ -6,6 +6,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -55,6 +56,29 @@ public final class RuntimeMappings {
         return runtimeClassName(aliases);
     }
 
+    /**
+     * Every name a class can have at runtime, preferred one first. The
+     * namespace is inferred from whichever hook class was transformed last, so
+     * a single wrong guess must not make the whole reflection layer blind.
+     */
+    public static List<String> classNames(String name) {
+        String internalName = name.replace('.', '/');
+        String[] aliases = classes.get(internalName);
+        if (aliases == null) {
+            String named = namedClasses.get(internalName);
+            aliases = named == null ? null : classes.get(named);
+        }
+        if (aliases == null) {
+            return List.of(internalName);
+        }
+        Set<String> names = new LinkedHashSet<>();
+        if (namespace >= 0 && namespace + 1 < aliases.length) {
+            names.add(aliases[namespace + 1]);
+        }
+        names.addAll(Arrays.asList(aliases));
+        return new ArrayList<>(names);
+    }
+
     public static boolean matchesClass(Class<?> type, String namedInternalName) {
         if (type == null) {
             return false;
@@ -69,7 +93,12 @@ public final class RuntimeMappings {
         if (aliases == null) {
             return actualName.equals(expectedName);
         }
-        return actualName.equals(aliases[namespace + 1]);
+        for (String alias : aliases) {
+            if (actualName.equals(alias)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static List<String> memberNames(String ownerName, String name, boolean field) {

@@ -4,9 +4,11 @@ import java.util.List;
 
 import bl.mc.Reflect;
 import bl.mc.Types;
+import bl.mc.Worlds;
 import bl.module.Category;
 import bl.module.Module;
 import bl.module.Setting;
+import bl.util.TimerUtil;
 import net.minecraft.entity.Entity;
 
 public final class Reach extends Module {
@@ -36,11 +38,16 @@ public final class Reach extends Module {
             List.of("Grim", "Mounted", "Raw")));
     private final Setting range = setting(Setting.decimal("Reach", 4.0, 3.0, 6.0));
     private final Setting blockRange = setting(Setting.decimal("Block reach", 5.0, 4.5, 6.0));
+    private final Setting throughWalls = setting(Setting.decimal("Through walls", 0.0, 0.0, 6.0));
+    private final Setting wallAttack = setting(Setting.bool("Wall attack", true,
+            () -> throughWalls.getDouble() > 0.0));
 
     private Object blockHolder;
     private Object entityHolder;
     private Double originalBlockRange;
     private Double originalEntityRange;
+    private final TimerUtil wallTimer = new TimerUtil();
+    private boolean wallAttackInProgress;
 
     public Reach() {
         super("Reach", Category.COMBAT, true);
@@ -67,7 +74,11 @@ public final class Reach extends Module {
             return;
         }
         apply(blockHolder, blockRange.getDouble(), true);
-        apply(entityHolder, range(), false);
+        double extra = throughWalls.getDouble();
+        apply(entityHolder, range() + Math.max(0.0, extra), false);
+        if (enabled && extra > 0.0 && wallAttack.getBool()) {
+            attackThroughWalls(extra);
+        }
     }
 
     /**
@@ -76,7 +87,7 @@ public final class Reach extends Module {
      * client; that is the only outcome Grim cannot flag.
      */
     public boolean onAttack(Entity target) {
-        if (!enabled || target == null || !checked(target)) {
+        if (!enabled || target == null || wallAttackInProgress || !checked(target)) {
             return false;
         }
         Object player = Reflect.player();
@@ -101,6 +112,94 @@ public final class Reach extends Module {
                 targetX - half, targetY, targetZ - half,
                 targetX + half, targetY + target.getHeight(), targetZ + half,
                 x, eyeY, z);
+    }
+
+    /**
+     * Sends an attack without waiting for the block-raycast to find an entity.
+     * The target has to be inside the configured reach-plus-wall distance and
+     * roughly inside the view cone. The rotation is left exactly where you pointed it, so this
+     * never turns the camera for you. Grim still raycasts its own world for
+     * line of sight, which no click can change.
+     */
+    private void attackThroughWalls(double extra) {
+        Object minecraft = Reflect.instance();
+        Object player = Reflect.player();
+        if (minecraft == null || player == null || !wallTimer.passed(200L)) {
+            return;
+        }
+        Object options = Reflect.getField(minecraft, "options");
+        Object attackKey = options == null ? null : Reflect.getField(options, "attackKey");
+        if (attackKey == null || !Boolean.TRUE.equals(Reflect.call(attackKey, "isPressed"))) {
+            return;
+        }
+        Object cooldown = Reflect.call(player, "getAttackCooldownProgress", 0.0f);
+        if (cooldown instanceof Number number && number.doubleValue() < 0.9) {
+            return;
+        }
+        Object crosshair = Reflect.getField(minecraft, "crosshairTarget");
+        if (crosshair != null
+                && (Types.isInstanceOf(crosshair, "net/minecraft/util/hit/EntityHitResult")
+                        || crosshair.getClass().getSimpleName().contains("EntityHitResult"))) {
+            return;
+        }
+
+        double eyeX = number(Reflect.call(player, "getX"));
+        double feetY = number(Reflect.call(player, "getY"));
+        double eyeZ = number(Reflect.call(player, "getZ"));
+        double rawEyeY = number(Reflect.call(player, "getEyeY"));
+        double eyeY = Double.isFinite(rawEyeY) ? rawEyeY : feetY + 1.62;
+        double yaw = Math.toRadians(Reflect.yaw());
+        double pitch = Math.toRadians(Reflect.pitch());
+        double forwardX = -Math.sin(yaw) * Math.cos(pitch);
+        double forwardY = -Math.sin(pitch);
+        double forwardZ = Math.cos(yaw) * Math.cos(pitch);
+        double max = range() + extra;
+        double maxSquared = max * max;
+        double bestDistance = maxSquared;
+        Object best = null;
+
+        for (Object entity : Worlds.entitiesView()) {
+            if (entity == player || !Types.isInstanceOf(entity,
+                    "net/minecraft/world/entity/LivingEntity") || !Worlds.alive(entity)) {
+                continue;
+            }
+            double x = Worlds.coordinate(entity, "getX", "x");
+            double y = Worlds.coordinate(entity, "getY", "y");
+            double z = Worlds.coordinate(entity, "getZ", "z");
+            Object heightValue = Reflect.call(entity, "getHeight");
+            double height = heightValue instanceof Number number ? number.doubleValue() : 1.8;
+            double dx = x - eyeX;
+            double dy = y + height * 0.5 - eyeY;
+            double dz = z - eyeZ;
+            double distance = dx * dx + dy * dy + dz * dz;
+            if (distance >= bestDistance || distance <= 0.000001) {
+                continue;
+            }
+            double inverse = 1.0 / Math.sqrt(distance);
+            double dot = forwardX * dx * inverse + forwardY * dy * inverse + forwardZ * dz * inverse;
+            // About 21 degrees off the crosshair: wide enough for a hitbox
+            // edge, narrow enough that a wall attack is still aimed.
+            if (dot < 0.93) {
+                continue;
+            }
+            best = entity;
+            bestDistance = distance;
+        }
+        if (best == null) {
+            return;
+        }
+        Object gameMode = Reflect.getField(minecraft, "gameMode");
+        if (gameMode == null) {
+            return;
+        }
+        wallAttackInProgress = true;
+        try {
+            Reflect.invoke(gameMode, "attack", player, best);
+            Worlds.swingMainHand(player);
+            wallTimer.reset();
+        } finally {
+            wallAttackInProgress = false;
+        }
     }
 
     /** Range actually handed to the client, clamped whenever Grim measures the hit. */
@@ -143,6 +242,7 @@ public final class Reach extends Module {
         restore(entityHolder, originalEntityRange);
         originalBlockRange = null;
         originalEntityRange = null;
+        wallAttackInProgress = false;
     }
 
     private void apply(Object holder, double target, boolean block) {

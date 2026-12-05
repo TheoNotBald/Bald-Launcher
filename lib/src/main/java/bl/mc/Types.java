@@ -16,16 +16,20 @@ public final class Types {
     }
 
     private static Optional<Class<?>> load(String internalName) {
-        try {
-            String runtimeName = RuntimeMappings.className(internalName);
-            ClassLoader loader = RuntimeMappings.gameLoader();
-            if (loader == null) {
-                loader = Thread.currentThread().getContextClassLoader();
-            }
-            return Optional.of(Class.forName(runtimeName.replace('/', '.'), true, loader));
-        } catch (ClassNotFoundException | LinkageError error) {
-            return Optional.empty();
+        ClassLoader loader = RuntimeMappings.gameLoader();
+        if (loader == null) {
+            loader = Thread.currentThread().getContextClassLoader();
         }
+        // Try every mapped name: the runtime namespace is a guess taken from
+        // the last transformed hook class and must not disable the agent.
+        for (String runtimeName : RuntimeMappings.classNames(internalName)) {
+            try {
+                return Optional.of(Class.forName(runtimeName.replace('/', '.'), true, loader));
+            } catch (ClassNotFoundException | LinkageError ignored) {
+                // Fall through to the next alias.
+            }
+        }
+        return Optional.empty();
     }
 
     public static boolean matches(Class<?> type, String internalName) {

@@ -12,7 +12,7 @@ function sortCompatibleModrinthModpackVersions(versions, mcVersion, loader) {
       && Array.isArray(version.loaders)
       && version.loaders.some(value => String(value).toLowerCase() === requestedLoader)
       && Array.isArray(version.files)
-      && version.files.some(file => file?.primary !== false && /\.mrpack$/i.test(String(file.filename || ''))))
+      && version.files.some(file => /\.mrpack$/i.test(String(file.filename || ''))))
     .slice()
     .sort((left, right) => {
       const releasePriority = Number(right.version_type === 'release') - Number(left.version_type === 'release');
@@ -26,6 +26,16 @@ function sortCompatibleModrinthModpackVersions(versions, mcVersion, loader) {
         { numeric: true, sensitivity: 'base' },
       );
     });
+}
+
+function selectModrinthModpackVersion(versions, mcVersion, loader, versionId = '') {
+  const compatible = sortCompatibleModrinthModpackVersions(versions, mcVersion, loader);
+  if (!versionId) return compatible[0] || null;
+  const selected = compatible.find(version => String(version.id) === String(versionId));
+  if (!selected) {
+    throw new Error(`The selected modpack release is unavailable or does not support Minecraft ${mcVersion} with ${loader}.`);
+  }
+  return selected;
 }
 
 function validateModrinthPackDependencies(dependencies, mcVersion, loader, requireDeclaredDependencies = false) {
@@ -76,6 +86,7 @@ function createOneClientProfileMetadata(sourceProfile, modpackVersion) {
 module.exports = {
   ONECLIENT_MODPACK_PROJECT_ID,
   createOneClientProfileMetadata,
+  selectModrinthModpackVersion,
   sortCompatibleModrinthModpackVersions,
   validateModrinthPackDependencies,
 };

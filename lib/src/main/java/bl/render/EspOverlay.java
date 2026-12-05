@@ -1,37 +1,34 @@
 package bl.render;
 
-import java.nio.ByteBuffer;
-import java.nio.FloatBuffer;
-import java.nio.IntBuffer;
-
-import org.lwjgl.BufferUtils;
-import org.lwjgl.glfw.GLFW;
-import org.lwjgl.opengl.GL;
-import org.lwjgl.opengl.GL11;
-import org.lwjgl.opengl.GL12;
-import org.lwjgl.opengl.GL13;
-import org.lwjgl.opengl.GL14;
-import org.lwjgl.opengl.GL15;
-import org.lwjgl.opengl.GL20;
-import org.lwjgl.opengl.GL30;
+import bl.AgentLog;
 
 import bl.Bl;
 
 /**
- * Transparent, click-through, always-on-top GLFW window that draws the ESP
- * outside Minecraft's framebuffer, so window capture (OBS window capture,
- * Discord window share, Medal) cannot see it while display capture still can.
+ * Transparent, click-through, always-on-top Win32 layered window that draws the
+ * ESP and ClickGui outside Minecraft's framebuffer and outside every screen
+ * capture.
  *
- * <p>The window owns a second GL context on its own thread. The game thread
- * only ever calls {@link #submit(EspSnapshot)} with an immutable snapshot; it
- * never makes a context current and never touches a GL object.</p>
+ * <p>No OpenGL context is created here. Doing that inside a VulkanMod process
+ * loses the Vulkan device (VK_ERROR_DEVICE_LOST), which is why an earlier build
+ * of this overlay crashed the game. Instead the overlay thread rasterises the
+ * frame in software and hands the bitmap to {@code UpdateLayeredWindowIndirect};
+ * GDI does the compositing. The window is marked
+ * {@code WDA_EXCLUDEFROMCAPTURE}, so Discord screen share and Medal clips do not
+ * contain it while the player still sees it.</p>
+ *
+ * <p>The overlay tracks the game window through Win32 directly
+ * ({@code GetClientRect} + {@code ClientToScreen}), never through GLFW, so it
+ * follows moves, resizes, DPI changes and borderless fullscreen and can read the
+ * geometry from its own thread. It is hidden whenever the game is minimised,
+ * unfocused or has no client area, so nothing ever floats over other apps.</p>
+ *
+ * <p>The game thread only ever calls {@link #submit(EspSnapshot)} with an
+ * immutable snapshot; it never rasterises. The window itself is created and
+ * destroyed on the game thread, because that thread already runs the Win32
+ * message pump through GLFW.</p>
  */
 public final class EspOverlay {
-
-    /** Window attribute value for mouse passthrough (added in GLFW 3.4). */
-    private static final int MOUSE_PASSTHROUGH = 0x0002000D;
-    private static final int MAX_VERTICES = 24576;
-    private static final int FLOATS_PER_VERTEX = 8;
 
     private static final EspOverlay INSTANCE = new EspOverlay();
 
@@ -40,6 +37,13 @@ public final class EspOverlay {
     }
 
     private volatile EspSnapshot pending = EspSnapshot.EMPTY;
+    /**
+     * When the last world snapshot arrived. The game submits one per rendered
+     * world frame, so an old snapshot means the player has left the world (title
+     * screen, disconnect, closing) and the ESP must go away instead of freezing
+     * on the desktop.
+     */
+    private volatile long snapshotStamp;
     private volatile GuiSnapshot gui = null;
     private volatile long guiStamp = 0L;
     private volatile boolean enabled = true;
@@ -47,22 +51,40 @@ public final class EspOverlay {
     private volatile boolean ready;
     private volatile boolean failed;
     private volatile long gameWindow;
+    private volatile Object gameWindowObject;
     private volatile String passthrough = "not probed";
+    private volatile boolean reportedUnsupported;
+    private volatile long lastWaitLog;
 
     private Thread thread;
-    private long window;
+    private volatile Win32LayeredWindow window;
     private boolean installedShutdownHook;
+    private final SoftCanvas canvas = new SoftCanvas();
+    /** Band views over the canvas pixels, one per raster thread. */
+    private volatile SoftCanvas[] bands;
+    private final int[] bounds = new int[4];
 
-    private int program;
-    private int vertexArray;
-    private int vertexBuffer;
-    private int fontTexture;
-    private int viewportUniform;
-    private int fontUniform;
-    private final FloatBuffer vertices = BufferUtils.createFloatBuffer(MAX_VERTICES * FLOATS_PER_VERTEX);
-    private final int[] shaderLog = new int[1];
-
-    private boolean windowShown;
+    /** Written by the overlay thread once the ClickGui is actually painted. */
+    private volatile boolean guiShowing;
+    private boolean paintedOnce;
+    private int presentFailures;
+    private int frameErrors;
+    /** When the window first failed to show itself with content waiting. */
+    private long showGraceNanos;
+    private volatile long paints;
+    /** Last time a frame was confirmed on screen and the last real upload. */
+    private volatile long lastPaintNanos;
+    private volatile long lastGuiPaintNanos;
+    private long lastPresentNanos;
+    /** Minimum gap between uploads: one per monitor refresh. */
+    private long presentIntervalNanos = 8_000_000L;
+    /** Fingerprint of the pixels already on screen. */
+    private long lastSignature;
+    /** Set when the bitmap on screen cannot be trusted (show, move, resize). */
+    private boolean repaintNeeded = true;
+    private volatile int presentRate;
+    private long rateStartNanos;
+    private long rateStartPaints;
     private int lastX = Integer.MIN_VALUE;
     private int lastY = Integer.MIN_VALUE;
     private int lastWidth = Integer.MIN_VALUE;
@@ -76,19 +98,115 @@ public final class EspOverlay {
     }
 
     public boolean isActive() {
-        return enabled && ready && !failed;
+        return enabled && ready && !failed && window != null;
+    }
+
+    /**
+     * True when the overlay can and should host the ESP and the ClickGui. The
+     * game thread checks this before falling back to its own framebuffer, which
+     * is exactly the drawing a screen capture would see.
+     */
+    public boolean externalPreferred() {
+        return enabled && !failed && !unavailable() && window != null;
+    }
+
+    /**
+     * True when this runtime cannot host the layered window at all. There is no
+     * VulkanMod exclusion any more: the overlay never touches OpenGL, so it runs
+     * on the Vulkan backend too.
+     */
+    public boolean unavailable() {
+        return !Win32LayeredWindow.supported() || !Win32Window.supported();
     }
 
     public String passthroughPath() {
         return passthrough;
     }
 
-    /**
-     * True when this build can make the overlay click-through, which is the
-     * prerequisite for hosting an interactive GUI in it.
-     */
+    /** Result of hiding this window from Discord, Medal and other captures. */
+    public String captureExclusion() {
+        Win32LayeredWindow layered = window;
+        return layered != null ? layered.affinity() : "window missing";
+    }
+
+    /** True when the window itself is excluded from display capture. */
+    public boolean captureExcluded() {
+        return "excluded".equals(captureExclusion());
+    }
+
+    /** True when the overlay window cannot take mouse focus from the game. */
     public boolean passthroughSupported() {
-        return "glfw-attribute".equals(passthrough) || "raw-constant".equals(passthrough);
+        return "layered-transparent".equals(passthrough);
+    }
+
+    /**
+     * True when this runtime should host the ESP and the dashboard. The window
+     * may not be created yet; {@link #start()} creates it on the game thread,
+     * which is what keeps the first dashboard frame out of the game window.
+     */
+    public boolean canHost() {
+        return enabled && !failed && !unavailable();
+    }
+
+    /**
+     * True when the overlay has actually put a frame on screen in the last
+     * quarter second. The game thread owns its own framebuffer and only stops
+     * drawing there while this is true, so a window that exists but never paints
+     * can no longer hide the ESP and the ClickGui from the player.
+     */
+    public boolean painting() {
+        long last = lastPaintNanos;
+        return enabled && !failed && last != 0L && System.nanoTime() - last < PAINT_GRACE_NANOS;
+    }
+
+    /** True when the ClickGui itself is on screen in the overlay right now. */
+    public boolean guiPainting() {
+        long last = lastGuiPaintNanos;
+        return enabled && !failed && guiShowing && last != 0L
+                && System.nanoTime() - last < PAINT_GRACE_NANOS;
+    }
+
+    /**
+     * How long the game thread trusts the last present before drawing itself.
+     * A single slow frame must not flash the captured copy back onto the screen
+     * while the overlay is still alive, so the grace covers several frames; a
+     * window that is really gone stops being trusted by {@link #fail()} at once.
+     */
+    private static final long PAINT_GRACE_NANOS = 2_000_000_000L;
+
+    /** How long the last world snapshot stays valid after the world pass stops. */
+    private static final long SNAPSHOT_STALE_NANOS = 1_000_000_000L;
+
+    /**
+     * True once this window has actually painted a ClickGui frame. The game
+     * thread uses this only for diagnostics; suppression of the framebuffer no
+     * longer depends on it, because a late first frame must not leak the GUI.
+     */
+    public boolean guiShowing() {
+        Win32LayeredWindow layered = window;
+        return guiShowing && layered != null && layered.isShown();
+    }
+
+    /**
+     * One-line state for the periodic agent log: whether the window is really
+     * shown, whether the GUI is painted there, and the exact rectangle it
+     * follows. This is what tells a working overlay apart from a silent
+     * fallback into Minecraft's own framebuffer.
+     */
+    public String diagnostics() {
+        Win32LayeredWindow layered = window;
+        String rect = lastWidth == Integer.MIN_VALUE ? "none"
+                : lastWidth + "x" + lastHeight + "@" + lastX + "," + lastY;
+        return "overlayShown=" + (layered != null && layered.isShown())
+                + " overlayGui=" + guiShowing()
+                + " overlayRect=" + rect
+                + " painting=" + painting()
+                + " capture=" + captureExclusion()
+                + " hwnd=0x" + Long.toHexString(gameWindow)
+                + " focused=" + Win32Window.inForeground(gameWindow)
+                + " paints=" + paints
+                + " hz=" + presentRate
+                + " mode=" + (failed ? "in-game" : "overlay");
     }
 
     /** Draws the ClickGui in the overlay; null returns to the game's framebuffer. */
@@ -103,8 +221,20 @@ public final class EspOverlay {
         }
     }
 
+    /** Attaches the game's {@code Window} object; the handle is resolved lazily. */
+    public void attachGameWindow(Object window) {
+        if (window != null) {
+            gameWindowObject = window;
+            long handle = Win32Window.resolveHandle(window);
+            if (handle != 0L) {
+                gameWindow = handle;
+            }
+        }
+    }
+
     public void submit(EspSnapshot snapshot) {
         pending = snapshot == null ? EspSnapshot.EMPTY : snapshot;
+        snapshotStamp = System.nanoTime();
     }
 
     public boolean toggle() {
@@ -115,9 +245,33 @@ public final class EspOverlay {
         return enabled;
     }
 
+    /**
+     * Creates the window on the calling thread (the game thread, which already
+     * pumps Win32 messages) and starts the raster thread.
+     */
     public synchronized void start() {
         if (running || failed) {
             return;
+        }
+        if (unavailable()) {
+            if (!reportedUnsupported) {
+                reportedUnsupported = true;
+                AgentLog.info("[Bald ESP] layered window APIs unavailable; drawing in-game");
+            }
+            return;
+        }
+        if (window == null) {
+            Win32LayeredWindow layered = new Win32LayeredWindow();
+            if (!layered.create(320, 240)) {
+                failed = true;
+                AgentLog.error("[Bald ESP] Windows refused to create the layered overlay window");
+                return;
+            }
+            // WS_EX_TRANSPARENT makes the window click-through, so mouse input,
+            // the cursor grab and the ClickGui's own input handling stay in-game.
+            passthrough = "layered-transparent";
+            window = layered;
+            AgentLog.info("[Bald ESP] window capture exclusion: " + layered.excludeFromCapture());
         }
         running = true;
         if (!installedShutdownHook) {
@@ -128,19 +282,27 @@ public final class EspOverlay {
                 Bl.reportFailure("ESP overlay shutdown hook", t);
             }
         }
+        Win32LayeredWindow active = window;
+        int hz = Math.max(30, Math.min(500, active == null ? 60 : active.refreshRate()));
+        presentIntervalNanos = Math.max(2_000_000L, 1_000_000_000L / hz);
+        repaintNeeded = true;
         thread = new Thread(this::run, "Bald ESP overlay");
         thread.setDaemon(true);
         thread.start();
+        AgentLog.info("[Bald ESP] overlay window ready (software layered, no GL), passthrough: "
+                + passthrough + ", capture: " + captureExclusion() + ", present<=" + hz + "Hz");
     }
 
     public synchronized void shutdown() {
-        if (!running) {
+        if (!running && window == null) {
             return;
         }
         running = false;
         pending = EspSnapshot.EMPTY;
         gui = null;
+        guiShowing = false;
         Thread worker = thread;
+        thread = null;
         if (worker != null && worker != Thread.currentThread()) {
             try {
                 worker.join(1500L);
@@ -148,20 +310,33 @@ public final class EspOverlay {
                 Thread.currentThread().interrupt();
             }
         }
-        thread = null;
+        destroy();
     }
 
     private void run() {
+        ready = true;
         try {
-            init();
-            ready = true;
-            System.out.println("[Bald ESP] overlay window ready, GLFW " + GLFW.glfwGetVersionString()
-                    + ", mouse passthrough: " + passthrough);
             while (running) {
-                frame();
-                GLFW.glfwPollEvents();
+                int wait = 2;
                 try {
-                    Thread.sleep(2L);
+                    wait = frame();
+                    frameErrors = 0;
+                } catch (Throwable t) {
+                    // One failed frame must not hand the ESP and the ClickGui
+                    // back to Minecraft's framebuffer, where every capture sees
+                    // them, for the rest of the session.
+                    if (++frameErrors == 1) {
+                        Bl.reportFailure("ESP overlay frame", t);
+                    } else if (frameErrors >= 180) {
+                        fail("the overlay keeps failing to draw");
+                        break;
+                    }
+                }
+                try {
+                    // A skipped tick is cheap: the loop wakes again in a few
+                    // milliseconds, which is enough to follow the camera without
+                    // spinning while nothing on screen has changed.
+                    Thread.sleep(Math.max(1, Math.min(8, wait)));
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     break;
@@ -173,260 +348,385 @@ public final class EspOverlay {
         } finally {
             ready = false;
             running = false;
-            destroy();
         }
     }
 
-    private void init() {
-        if (GLFW.glfwGetCurrentContext() != 0L) {
-            throw new IllegalStateException("Overlay thread must not inherit the game's GL context");
+    private int frame() {
+        Win32LayeredWindow layered = window;
+        if (layered == null || failed) {
+            return 8;
         }
-        GLFW.glfwDefaultWindowHints();
-        GLFW.glfwWindowHint(GLFW.GLFW_VISIBLE, GLFW.GLFW_FALSE);
-        GLFW.glfwWindowHint(GLFW.GLFW_DECORATED, GLFW.GLFW_FALSE);
-        GLFW.glfwWindowHint(GLFW.GLFW_FLOATING, GLFW.GLFW_TRUE);
-        GLFW.glfwWindowHint(GLFW.GLFW_FOCUS_ON_SHOW, GLFW.GLFW_FALSE);
-        GLFW.glfwWindowHint(GLFW.GLFW_RESIZABLE, GLFW.GLFW_TRUE);
-        GLFW.glfwWindowHint(GLFW.GLFW_TRANSPARENT_FRAMEBUFFER, GLFW.GLFW_TRUE);
-        GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MAJOR, 3);
-        GLFW.glfwWindowHint(GLFW.GLFW_CONTEXT_VERSION_MINOR, 3);
-        GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_PROFILE, GLFW.GLFW_OPENGL_CORE_PROFILE);
-        GLFW.glfwWindowHint(GLFW.GLFW_OPENGL_FORWARD_COMPAT, GLFW.GLFW_TRUE);
-        window = GLFW.glfwCreateWindow(320, 240, "Bald ESP", 0L, 0L);
-        if (window == 0L) {
-            throw new IllegalStateException("GLFW refused to create the overlay window");
+        EspSnapshot snapshot = pending;
+        GuiSnapshot guiSnapshot = gui;
+        long stampNow = System.nanoTime();
+        // A screen that closes without going through Bl.closeMenu would otherwise
+        // leave its last frame on the desktop, so the snapshot has to stay fresh.
+        boolean guiMode = guiSnapshot != null && stampNow - guiStamp < 400_000_000L;
+        // The world pass stops when the player leaves the world, and then the
+        // last snapshot is the only thing left for the overlay to draw. It is
+        // expired instead of staying on screen over the title screen.
+        boolean worldMode = !guiMode && snapshot != null && !snapshot.isEmpty()
+                && stampNow - snapshotStamp < SNAPSHOT_STALE_NANOS;
+        if (!guiMode && !worldMode) {
+            hide();
+            showGraceNanos = 0L;
+            return 4;
         }
-        GLFW.glfwMakeContextCurrent(window);
-        GLFW.glfwSwapInterval(0);
-        GL.createCapabilities();
-        GLFW.glfwSetWindowAttrib(window, GLFW.GLFW_FLOATING, GLFW.GLFW_TRUE);
-        GLFW.glfwSetWindowAttrib(window, GLFW.GLFW_FOCUS_ON_SHOW, GLFW.GLFW_FALSE);
-        passthrough = applyMousePassthrough(window);
-        createProgram();
-        createFontTexture();
-        createBuffers();
+
+        long game = gameWindow;
+        if (game != 0L && !Win32Window.exists(game)) {
+            gameWindow = 0L;
+            game = 0L;
+        }
+        if (game == 0L) {
+            // Class-based lookup first: it needs no GL context, so it also works
+            // on the Vulkan backend where GLFW hands out no window at all.
+            game = Win32Window.gameWindow();
+            if (game == 0L) {
+                game = Win32Window.resolveHandle(gameWindowObject);
+            }
+            if (game != 0L) {
+                gameWindow = game;
+                AgentLog.info("[Bald ESP] game window resolved: 0x" + Long.toHexString(game));
+            }
+        }
+        if (game == 0L) {
+            hide();
+            waitFor("no Minecraft window handle");
+            stall("the game window handle could not be resolved");
+            return 8;
+        }
+        if (!Win32Window.clientBounds(game, bounds)) {
+            hide();
+            waitFor("no client area (minimised or hidden)");
+            if (Win32Window.visible(game) && !Win32Window.minimized(game)) {
+                // Visible, not minimised, yet no client area: the handle is a
+                // GLFW pointer rather than an HWND, and User32 cannot read it.
+                stall("the game window reports no client area");
+            } else {
+                showGraceNanos = 0L;
+            }
+            return 8;
+        }
+        // The game window must be the one the user is actually in, read live from
+        // Win32. GLFW focus is unreliable on the Vulkan backend and could report
+        // "focused" forever, which left the ClickGui and the ESP hanging over
+        // other applications after Alt-Tab.
+        if (!Win32Window.inForeground(game) || Win32Window.minimized(game)
+                || !Win32Window.visible(game)) {
+            hide();
+            showGraceNanos = 0L;
+            return 4;
+        }
+
+        int gameX = bounds[0];
+        int gameY = bounds[1];
+        int gameWidth = bounds[2];
+        int gameHeight = bounds[3];
+
+        if (gameX != lastX || gameY != lastY || gameWidth != lastWidth || gameHeight != lastHeight) {
+            layered.move(gameX, gameY, gameWidth, gameHeight);
+            lastX = gameX;
+            lastY = gameY;
+            lastWidth = gameWidth;
+            lastHeight = gameHeight;
+            repaintNeeded = true;
+        }
+        if (!layered.ensureSize(gameWidth, gameHeight)) {
+            hide();
+            stall("the overlay bitmap could not be allocated");
+            return 8;
+        }
+
+        long now = System.nanoTime();
+        boolean shown = layered.isShown();
+        if (shown && now - lastPresentNanos < presentIntervalNanos) {
+            // The monitor cannot show more than one upload per refresh, so a
+            // newer frame waits here instead of being uploaded and never seen.
+            touch(now, guiMode);
+            return 1;
+        }
+
+        // Fingerprint before touching any pixels: a frame identical to the one
+        // already on screen is left alone. Re-uploading a full-screen surface
+        // that has not changed is pure desktop-compositor work, and it was what
+        // kept the window manager busy while the player stood still.
+        long signature = signatureOf(snapshot, guiSnapshot, guiMode,
+                gameX, gameY, gameWidth, gameHeight);
+        if (!repaintNeeded && shown && signature == lastSignature) {
+            touch(now, guiMode);
+            // Nothing new to show, so hold the next comparison until a whole
+            // refresh has passed rather than hashing thousands of coordinates
+            // hundreds of times a second.
+            lastPresentNanos = now;
+            return 4;
+        }
+
+        prepareCanvas(gameWidth, gameHeight);
+        if (guiMode) {
+            paintBands(target -> paintGui(target, guiSnapshot, gameWidth, gameHeight));
+        } else {
+            paintBands(target -> paintEsp(target, snapshot, gameWidth, gameHeight));
+        }
+        boolean painted = layered.present(canvas.pixels());
+        guiShowing = guiMode && painted;
+        if (painted) {
+            long paintedAt = System.nanoTime();
+            lastPaintNanos = paintedAt;
+            lastPresentNanos = paintedAt;
+            lastSignature = signature;
+            repaintNeeded = false;
+            if (guiMode) {
+                lastGuiPaintNanos = paintedAt;
+            }
+            presentFailures = 0;
+            paints++;
+            if (rateStartNanos == 0L) {
+                rateStartNanos = paintedAt;
+                rateStartPaints = paints;
+            } else if (paintedAt - rateStartNanos >= 1_000_000_000L) {
+                presentRate = (int) ((paints - rateStartPaints) * 1_000_000_000L
+                        / (paintedAt - rateStartNanos));
+                rateStartNanos = paintedAt;
+                rateStartPaints = paints;
+            }
+            // Re-assert top-most rarely: every SetWindowPos makes the desktop
+            // window manager recompose the surface, which showed up as a small
+            // jump of the whole overlay.
+            if (paints % 600L == 0L) {
+                layered.raise();
+            }
+            if (!paintedOnce) {
+                paintedOnce = true;
+                AgentLog.info("[Bald ESP] overlay painting " + gameWidth + "x" + gameHeight
+                        + " at " + gameX + "," + gameY + ", hwnd=0x" + Long.toHexString(game)
+                        + ", capture " + layered.affinity());
+            }
+        } else if (++presentFailures >= 20) {
+            fail("the layered window keeps refusing frames");
+            return 8;
+        }
+        // SetWindowPos asked Windows to show the window. If it is still not
+        // visible it would swallow the ESP and the ClickGui, so the framebuffer
+        // path takes the drawing back after two seconds.
+        if (Win32Window.visible(layered.handle())) {
+            showGraceNanos = 0L;
+        } else {
+            stall("the overlay window never became visible");
+        }
+        return 2;
     }
 
     /**
-     * GLFW only gained GLFW_MOUSE_PASSTHROUGH in 3.4 and Minecraft ships 3.3.x,
-     * so the attribute is set through the binding constant first and retried
-     * with the raw attribute value. Both paths are probed by reading the
-     * attribute back, because an unsupported attribute is a silent no-op.
+     * Keeps the "a frame is on screen" timestamps fresh without uploading
+     * anything. Without this a static overlay would look dead after two seconds
+     * and the game thread would start drawing the ESP in its own framebuffer,
+     * where every screen capture sees it.
      */
-    private static String applyMousePassthrough(long handle) {
-        try {
-            GLFW.glfwSetWindowAttrib(handle, GLFW.GLFW_MOUSE_PASSTHROUGH, GLFW.GLFW_TRUE);
-            if (GLFW.glfwGetWindowAttrib(handle, GLFW.GLFW_MOUSE_PASSTHROUGH) == GLFW.GLFW_TRUE) {
-                return "glfw-attribute";
-            }
-        } catch (Throwable ignored) {
-            // The binding predates the constant; fall through to the raw value.
-        }
-        try {
-            GLFW.glfwSetWindowAttrib(handle, MOUSE_PASSTHROUGH, GLFW.GLFW_TRUE);
-            if (GLFW.glfwGetWindowAttrib(handle, MOUSE_PASSTHROUGH) == GLFW.GLFW_TRUE) {
-                return "raw-constant";
-            }
-        } catch (Throwable ignored) {
-            // Unsupported by the bundled native; caller reports it.
-        }
-        return "unsupported (bundled GLFW predates 3.4)";
-    }
-
-    private void createProgram() {
-        String vertexSource = """
-                #version 330 core
-                layout(location = 0) in vec2 aPos;
-                layout(location = 1) in vec2 aUv;
-                layout(location = 2) in vec4 aColor;
-                uniform vec2 uViewport;
-                out vec2 vUv;
-                out vec4 vColor;
-                void main() {
-                    vec2 ndc = vec2(aPos.x / uViewport.x * 2.0 - 1.0, 1.0 - aPos.y / uViewport.y * 2.0);
-                    gl_Position = vec4(ndc, 0.0, 1.0);
-                    vUv = aUv;
-                    vColor = aColor;
-                }
-                """;
-        String fragmentSource = """
-                #version 330 core
-                in vec2 vUv;
-                in vec4 vColor;
-                uniform sampler2D uFont;
-                out vec4 fragColor;
-                void main() {
-                    float mask = vUv.x < 0.0 ? 1.0 : texture(uFont, vUv).r;
-                    float alpha = vColor.a * mask;
-                    if (alpha <= 0.002) {
-                        discard;
-                    }
-                    fragColor = vec4(vColor.rgb * alpha, alpha);
-                }
-                """;
-        int vertexShader = compile(GL20.GL_VERTEX_SHADER, vertexSource);
-        int fragmentShader = compile(GL20.GL_FRAGMENT_SHADER, fragmentSource);
-        program = GL20.glCreateProgram();
-        GL20.glAttachShader(program, vertexShader);
-        GL20.glAttachShader(program, fragmentShader);
-        GL20.glLinkProgram(program);
-        GL20.glGetProgramiv(program, GL20.GL_LINK_STATUS, shaderLog);
-        if (shaderLog[0] == GL11.GL_FALSE) {
-            String log = GL20.glGetProgramInfoLog(program);
-            GL20.glDeleteProgram(program);
-            program = 0;
-            throw new IllegalStateException("Overlay shader link failed: " + log);
-        }
-        GL20.glDeleteShader(vertexShader);
-        GL20.glDeleteShader(fragmentShader);
-        viewportUniform = GL20.glGetUniformLocation(program, "uViewport");
-        fontUniform = GL20.glGetUniformLocation(program, "uFont");
-    }
-
-    private int compile(int type, String source) {
-        int shader = GL20.glCreateShader(type);
-        GL20.glShaderSource(shader, source);
-        GL20.glCompileShader(shader);
-        GL20.glGetShaderiv(shader, GL20.GL_COMPILE_STATUS, shaderLog);
-        if (shaderLog[0] == GL11.GL_FALSE) {
-            String log = GL20.glGetShaderInfoLog(shader);
-            GL20.glDeleteShader(shader);
-            throw new IllegalStateException("Overlay shader compile failed: " + log);
-        }
-        return shader;
-    }
-
-    private void createFontTexture() {
-        byte[] atlas = BitmapFont.atlas();
-        ByteBuffer pixels = BufferUtils.createByteBuffer(atlas.length);
-        pixels.put(atlas).flip();
-        fontTexture = GL11.glGenTextures();
-        GL11.glBindTexture(GL11.GL_TEXTURE_2D, fontTexture);
-        GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, 1);
-        GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL30.GL_R8, BitmapFont.ATLAS_WIDTH, BitmapFont.ATLAS_HEIGHT,
-                0, GL11.GL_RED, GL11.GL_UNSIGNED_BYTE, pixels);
-        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
-        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
-        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
-        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
-    }
-
-    private void createBuffers() {
-        vertexArray = GL30.glGenVertexArrays();
-        vertexBuffer = GL15.glGenBuffers();
-        GL30.glBindVertexArray(vertexArray);
-        GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, vertexBuffer);
-        int stride = FLOATS_PER_VERTEX * Float.BYTES;
-        GL20.glEnableVertexAttribArray(0);
-        GL20.glVertexAttribPointer(0, 2, GL11.GL_FLOAT, false, stride, 0L);
-        GL20.glEnableVertexAttribArray(1);
-        GL20.glVertexAttribPointer(1, 2, GL11.GL_FLOAT, false, stride, 2L * Float.BYTES);
-        GL20.glEnableVertexAttribArray(2);
-        GL20.glVertexAttribPointer(2, 4, GL11.GL_FLOAT, false, stride, 4L * Float.BYTES);
-        GL30.glBindVertexArray(0);
-    }
-
-    private void frame() {
-        long game = gameWindow;
-        if (game == 0L) {
-            hide();
-            return;
-        }
-        int[] first = new int[1];
-        int[] second = new int[1];
-        GLFW.glfwGetWindowPos(game, first, second);
-        int gameX = first[0];
-        int gameY = second[0];
-        GLFW.glfwGetWindowSize(game, first, second);
-        int gameWidth = first[0];
-        int gameHeight = second[0];
-        boolean iconified = GLFW.glfwGetWindowAttrib(game, GLFW.GLFW_ICONIFIED) == GLFW.GLFW_TRUE;
-        boolean visible = GLFW.glfwGetWindowAttrib(game, GLFW.GLFW_VISIBLE) == GLFW.GLFW_TRUE;
-        int cursor = GLFW.glfwGetInputMode(game, GLFW.GLFW_CURSOR);
-
-        EspSnapshot snapshot = pending;
-        GuiSnapshot guiSnapshot = gui;
-        // A screen that closes without going through Bl.closeMenu would otherwise
-        // leave its last frame on the desktop, so the snapshot has to stay fresh.
-        boolean guiMode = guiSnapshot != null && System.nanoTime() - guiStamp < 400_000_000L;
-        // The GUI is interactive, so it is only ever shown while the overlay is
-        // click-through; the world pass stays gated on a captured cursor.
-        boolean drawable = visible && !iconified && gameWidth > 0 && gameHeight > 0
-                && (guiMode || (snapshot != null && !snapshot.isEmpty()
-                        && cursor == GLFW.GLFW_CURSOR_DISABLED));
-        if (!drawable) {
-            hide();
-            return;
-        }
-
-        if (!windowShown) {
-            GLFW.glfwShowWindow(window);
-            windowShown = true;
-            lastX = Integer.MIN_VALUE;
-            lastY = Integer.MIN_VALUE;
-            lastWidth = Integer.MIN_VALUE;
-            lastHeight = Integer.MIN_VALUE;
-        }
-        if (gameX != lastX || gameY != lastY) {
-            GLFW.glfwSetWindowPos(window, gameX, gameY);
-            lastX = gameX;
-            lastY = gameY;
-        }
-        if (gameWidth != lastWidth || gameHeight != lastHeight) {
-            GLFW.glfwSetWindowSize(window, gameWidth, gameHeight);
-            lastWidth = gameWidth;
-            lastHeight = gameHeight;
-        }
-        int[] framebufferWidthBuffer = new int[1];
-        int[] framebufferHeightBuffer = new int[1];
-        GLFW.glfwGetFramebufferSize(window, framebufferWidthBuffer, framebufferHeightBuffer);
-        int framebufferWidth = framebufferWidthBuffer[0];
-        int framebufferHeight = framebufferHeightBuffer[0];
-        if (framebufferWidth <= 0 || framebufferHeight <= 0) {
-            return;
-        }
+    private void touch(long now, boolean guiMode) {
+        lastPaintNanos = now;
         if (guiMode) {
-            drawGui(guiSnapshot, framebufferWidth, framebufferHeight);
-        } else {
-            draw(snapshot, framebufferWidth, framebufferHeight);
+            lastGuiPaintNanos = now;
+            guiShowing = true;
         }
-        GLFW.glfwSwapBuffers(window);
+    }
+
+    /** Counts continuous failure to show the overlay, then gives up on it. */
+    private void stall(String reason) {
+        long now = System.nanoTime();
+        if (showGraceNanos == 0L) {
+            showGraceNanos = now;
+        } else if (now - showGraceNanos > 2_000_000_000L) {
+            fail(reason);
+        }
+    }
+
+    /**
+     * Gives the drawing back to Minecraft's own framebuffer. An ESP or ClickGui
+     * the player cannot see at all is worse than one a capture can see, so this
+     * is the last resort when the window cannot be shown or fed.
+     */
+    private void fail(String reason) {
+        if (failed) {
+            return;
+        }
+        failed = true;
+        running = false;
+        lastPaintNanos = 0L;
+        lastGuiPaintNanos = 0L;
+        hide();
+        AgentLog.error("[Bald ESP] " + reason
+                + "; drawing in-game again so the ESP and ClickGui stay visible");
+    }
+
+    private void waitFor(String reason) {
+        long now = System.currentTimeMillis();
+        if (now - lastWaitLog < 5000L) {
+            return;
+        }
+        lastWaitLog = now;
+        AgentLog.info("[Bald ESP] overlay waiting: " + reason);
     }
 
     private void hide() {
-        if (windowShown) {
-            GLFW.glfwHideWindow(window);
-            windowShown = false;
-            lastX = Integer.MIN_VALUE;
-            lastY = Integer.MIN_VALUE;
-            lastWidth = Integer.MIN_VALUE;
-            lastHeight = Integer.MIN_VALUE;
+        guiShowing = false;
+        lastGuiPaintNanos = 0L;
+        repaintNeeded = true;
+        Win32LayeredWindow layered = window;
+        if (layered != null && layered.isShown()) {
+            layered.hide();
         }
+        lastX = Integer.MIN_VALUE;
+        lastY = Integer.MIN_VALUE;
+        lastWidth = Integer.MIN_VALUE;
+        lastHeight = Integer.MIN_VALUE;
     }
 
-    private void draw(EspSnapshot snapshot, int framebufferWidth, int framebufferHeight) {
-        GL11.glViewport(0, 0, framebufferWidth, framebufferHeight);
-        GL11.glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-        GL11.glClear(GL11.GL_COLOR_BUFFER_BIT);
-        GL11.glDisable(GL11.GL_DEPTH_TEST);
-        GL11.glDisable(GL11.GL_CULL_FACE);
-        GL11.glDisable(GL11.GL_SCISSOR_TEST);
-        GL11.glEnable(GL11.GL_BLEND);
-        GL14.glBlendFuncSeparate(GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA,
-                GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA);
+    /** Owns the pixel buffer and splits it into one band per raster thread. */
+    private void prepareCanvas(int width, int height) {
+        if (width != canvas.width() || height != canvas.height() || bands == null) {
+            canvas.resize(width, height);
+            rebuildBands(width, height);
+        }
+        canvas.clear();
+    }
 
-        vertices.clear();
-        float scaleX = framebufferWidth / (float) snapshot.width;
-        float scaleY = framebufferHeight / (float) snapshot.height;
+    private void rebuildBands(int width, int height) {
+        int threads = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() - 1));
+        if (width < 256 || height < 256) {
+            threads = 1;
+        }
+        SoftCanvas[] group = new SoftCanvas[threads];
+        int rows = (height + threads - 1) / threads;
+        for (int index = 0; index < threads; index++) {
+            int top = index * rows;
+            int bottom = Math.min(height, top + rows);
+            group[index] = new SoftCanvas(canvas.pixels(), width, height, top, bottom);
+        }
+        bands = group;
+    }
+
+    private void paintBands(java.util.function.Consumer<SoftCanvas> job) {
+        SoftCanvas[] group = bands;
+        if (group == null || group.length <= 1) {
+            job.accept(canvas);
+            return;
+        }
+        java.util.stream.IntStream.range(0, group.length).parallel()
+                .forEach(index -> job.accept(group[index]));
+    }
+
+    private static final long HASH_SEED = 0xcbf29ce484222325L;
+    private static final long HASH_PRIME = 0x100000001b3L;
+
+    private static long mix(long hash, int value) {
+        hash ^= value & 0xFFFFFFFFL;
+        return hash * HASH_PRIME;
+    }
+
+    private static long mixFloats(long hash, float[] values) {
+        for (int index = 0; index < values.length; index++) {
+            hash = mix(hash, Float.floatToIntBits(values[index]));
+        }
+        return hash;
+    }
+
+    private static long mixInts(long hash, int[] values) {
+        for (int index = 0; index < values.length; index++) {
+            hash = mix(hash, values[index]);
+        }
+        return hash;
+    }
+
+    /**
+     * Fingerprint of exactly what would be rasterised. A frame identical to the
+     * one already on screen is not cleared, rasterised or uploaded again: the
+     * desktop compositor keeps showing the bitmap it already has. Uploading an
+     * unchanged full-screen surface was what kept the window manager busy, and
+     * it cost the game frames for nothing.
+     */
+    private long signatureOf(EspSnapshot snapshot, GuiSnapshot guiSnapshot, boolean guiMode,
+            int x, int y, int width, int height) {
+        long hash = HASH_SEED;
+        hash = mix(hash, x);
+        hash = mix(hash, y);
+        hash = mix(hash, width);
+        hash = mix(hash, height);
+        hash = mix(hash, guiMode ? 1 : 2);
+        if (guiMode) {
+            hash = mix(hash, guiSnapshot.width);
+            hash = mix(hash, guiSnapshot.height);
+            hash = mix(hash, guiSnapshot.primitives.length);
+            for (GuiSnapshot.Primitive primitive : guiSnapshot.primitives) {
+                hash = mix(hash, Float.floatToIntBits(primitive.clipX0()));
+                hash = mix(hash, Float.floatToIntBits(primitive.clipY0()));
+                hash = mix(hash, Float.floatToIntBits(primitive.clipX1()));
+                hash = mix(hash, Float.floatToIntBits(primitive.clipY1()));
+                if (primitive instanceof GuiSnapshot.Rect rect) {
+                    hash = mix(hash, Float.floatToIntBits(rect.x0()));
+                    hash = mix(hash, Float.floatToIntBits(rect.y0()));
+                    hash = mix(hash, Float.floatToIntBits(rect.x1()));
+                    hash = mix(hash, Float.floatToIntBits(rect.y1()));
+                    hash = mix(hash, rect.top());
+                    hash = mix(hash, rect.bottom());
+                } else if (primitive instanceof GuiSnapshot.Text text) {
+                    hash = mix(hash, Float.floatToIntBits(text.x()));
+                    hash = mix(hash, Float.floatToIntBits(text.y()));
+                    hash = mix(hash, Float.floatToIntBits(text.scale()));
+                    hash = mix(hash, text.color());
+                    hash = mix(hash, text.value().hashCode());
+                } else if (primitive instanceof GuiSnapshot.Icon icon) {
+                    hash = mix(hash, Float.floatToIntBits(icon.x()));
+                    hash = mix(hash, Float.floatToIntBits(icon.y()));
+                    hash = mix(hash, Float.floatToIntBits(icon.size()));
+                    hash = mix(hash, icon.key().hashCode());
+                }
+            }
+            return hash;
+        }
+        hash = mix(hash, snapshot.width);
+        hash = mix(hash, snapshot.height);
+        hash = mixFloats(hash, snapshot.segments);
+        hash = mixFloats(hash, snapshot.solids);
+        hash = mixInts(hash, snapshot.colors);
+        hash = mixInts(hash, snapshot.solidColors);
+        hash = mix(hash, snapshot.labels.length);
+        for (EspSnapshot.Label label : snapshot.labels) {
+            hash = mix(hash, Float.floatToIntBits(label.x()));
+            hash = mix(hash, Float.floatToIntBits(label.y()));
+            hash = mix(hash, Float.floatToIntBits(label.scale()));
+            hash = mix(hash, label.color());
+            hash = mix(hash, label.background());
+            hash = mix(hash, label.text().hashCode());
+        }
+        return hash;
+    }
+
+    private void paintEsp(SoftCanvas target, EspSnapshot snapshot, int width, int height) {
+        if (snapshot.width <= 0 || snapshot.height <= 0) {
+            return;
+        }
+        float scaleX = width / (float) snapshot.width;
+        float scaleY = height / (float) snapshot.height;
+
+        // Translucent fills go down first so the stroked outlines stay on top.
+        float[] solids = snapshot.solids;
+        int[] solidColors = snapshot.solidColors;
+        for (int index = 0, colorIndex = 0; index + 7 < solids.length
+                && colorIndex < solidColors.length; index += 8, colorIndex++) {
+            target.fillQuad(solids[index] * scaleX, solids[index + 1] * scaleY,
+                    solids[index + 2] * scaleX, solids[index + 3] * scaleY,
+                    solids[index + 4] * scaleX, solids[index + 5] * scaleY,
+                    solids[index + 6] * scaleX, solids[index + 7] * scaleY,
+                    solidColors[colorIndex]);
+        }
 
         float[] segments = snapshot.segments;
         int[] colors = snapshot.colors;
         for (int index = 0; index + 4 < segments.length; index += 5) {
-            float x1 = segments[index] * scaleX;
-            float y1 = segments[index + 1] * scaleY;
-            float x2 = segments[index + 2] * scaleX;
-            float y2 = segments[index + 3] * scaleY;
-            quad(x1, y1, x2, y2, segments[index + 4], colors[index / 5]);
+            target.line(segments[index] * scaleX, segments[index + 1] * scaleY,
+                    segments[index + 2] * scaleX, segments[index + 3] * scaleY,
+                    segments[index + 4], colors[index / 5]);
         }
 
         for (EspSnapshot.Label label : snapshot.labels) {
@@ -436,243 +736,48 @@ public final class EspOverlay {
             float top = label.y() * scaleY;
             int background = label.background();
             if (((background >>> 24) & 0xFF) > 0) {
-                rect(centerX - textWidth * 0.5f - 3.0f, top - 1.0f,
+                target.fillRect(centerX - textWidth * 0.5f - 3.0f, top - 1.0f,
                         centerX + textWidth * 0.5f + 3.0f, top + textHeight + 1.0f, background);
             }
-            drawText(label.text(), centerX - textWidth * 0.5f, top, label.scale() * scaleY, label.color());
+            target.text(label.text(), centerX - textWidth * 0.5f, top, label.scale() * scaleY,
+                    label.color());
         }
-
-        if (vertices.position() == 0) {
-            return;
-        }
-        vertices.flip();
-        GL20.glUseProgram(program);
-        GL20.glUniform2f(viewportUniform, framebufferWidth, framebufferHeight);
-        GL13.glActiveTexture(GL13.GL_TEXTURE0);
-        GL11.glBindTexture(GL11.GL_TEXTURE_2D, fontTexture);
-        GL20.glUniform1i(fontUniform, 0);
-        GL30.glBindVertexArray(vertexArray);
-        GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, vertexBuffer);
-        GL15.glBufferData(GL15.GL_ARRAY_BUFFER, vertices, GL15.GL_STREAM_DRAW);
-        GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, vertices.limit() / FLOATS_PER_VERTEX);
-        GL30.glBindVertexArray(0);
-        GL20.glUseProgram(0);
     }
 
-    /**
-     * Paints a recorded ClickGui display list. Primitives are grouped into runs
-     * that share a scissor rectangle; each run is uploaded and drawn with its own
-     * clip so scrolling columns keep their clipping.
-     */
-    private void drawGui(GuiSnapshot snapshot, int framebufferWidth, int framebufferHeight) {
-        GL11.glViewport(0, 0, framebufferWidth, framebufferHeight);
-        GL11.glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-        GL11.glClear(GL11.GL_COLOR_BUFFER_BIT);
-        GL11.glDisable(GL11.GL_DEPTH_TEST);
-        GL11.glDisable(GL11.GL_CULL_FACE);
-        GL11.glEnable(GL11.GL_BLEND);
-        GL14.glBlendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA,
-                GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA);
-
-        float scaleX = framebufferWidth / (float) Math.max(1, snapshot.width);
-        float scaleY = framebufferHeight / (float) Math.max(1, snapshot.height);
-
-        GL20.glUseProgram(program);
-        GL20.glUniform2f(viewportUniform, framebufferWidth, framebufferHeight);
-        GL13.glActiveTexture(GL13.GL_TEXTURE0);
-        GL11.glBindTexture(GL11.GL_TEXTURE_2D, fontTexture);
-        GL20.glUniform1i(fontUniform, 0);
-        GL30.glBindVertexArray(vertexArray);
-        GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, vertexBuffer);
-
-        vertices.clear();
-        float[] clip = null;
+    /** Paints a recorded ClickGui display list, honouring each primitive's clip. */
+    private void paintGui(SoftCanvas target, GuiSnapshot snapshot, int width, int height) {
+        float scaleX = width / (float) Math.max(1, snapshot.width);
+        float scaleY = height / (float) Math.max(1, snapshot.height);
         for (GuiSnapshot.Primitive primitive : snapshot.primitives) {
-            float[] next = { primitive.clipX0(), primitive.clipY0(),
-                    primitive.clipX1(), primitive.clipY1() };
-            if (!sameClip(clip, next)) {
-                flushGui(framebufferWidth, framebufferHeight, clip, scaleX, scaleY);
-                clip = next;
-            }
+            target.setClip(primitive.clipX0() * scaleX, primitive.clipY0() * scaleY,
+                    primitive.clipX1() * scaleX, primitive.clipY1() * scaleY);
             if (primitive instanceof GuiSnapshot.Rect box) {
-                gradientRect(box.x0() * scaleX, box.y0() * scaleY,
+                target.gradientRect(box.x0() * scaleX, box.y0() * scaleY,
                         box.x1() * scaleX, box.y1() * scaleY, box.top(), box.bottom());
             } else if (primitive instanceof GuiSnapshot.Text text) {
-                drawText(text.value(), text.x() * scaleX, text.y() * scaleY,
+                target.text(text.value(), text.x() * scaleX, text.y() * scaleY,
                         text.scale() * scaleY, text.color());
+            } else if (primitive instanceof GuiSnapshot.Icon icon) {
+                target.icon(icon.pixels(), icon.x() * scaleX, icon.y() * scaleY,
+                        icon.size() * scaleX);
             }
         }
-        flushGui(framebufferWidth, framebufferHeight, clip, scaleX, scaleY);
-
-        GL11.glDisable(GL11.GL_SCISSOR_TEST);
-        GL30.glBindVertexArray(0);
-        GL20.glUseProgram(0);
+        target.clearClip();
     }
 
-    private static boolean sameClip(float[] current, float[] next) {
-        if (current == null || next == null) {
-            return current == next;
-        }
-        return current[0] == next[0] && current[1] == next[1]
-                && current[2] == next[2] && current[3] == next[3];
-    }
-
-    private void flushGui(int framebufferWidth, int framebufferHeight, float[] clip,
-            float scaleX, float scaleY) {
-        if (vertices.position() == 0) {
-            return;
-        }
-        if (clip == null) {
-            GL11.glDisable(GL11.GL_SCISSOR_TEST);
-        } else {
-            int x0 = Math.max(0, Math.round(clip[0] * scaleX));
-            int y0 = Math.max(0, Math.round(clip[1] * scaleY));
-            int x1 = Math.min(framebufferWidth, Math.round(clip[2] * scaleX));
-            int y1 = Math.min(framebufferHeight, Math.round(clip[3] * scaleY));
-            GL11.glEnable(GL11.GL_SCISSOR_TEST);
-            GL11.glScissor(x0, framebufferHeight - y1, Math.max(0, x1 - x0), Math.max(0, y1 - y0));
-        }
-        vertices.flip();
-        GL15.glBufferData(GL15.GL_ARRAY_BUFFER, vertices, GL15.GL_STREAM_DRAW);
-        GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, vertices.limit() / FLOATS_PER_VERTEX);
-        vertices.clear();
-    }
-
-    private void gradientRect(float x0, float y0, float x1, float y1, int top, int bottom) {
-        float topAlpha = ((top >>> 24) & 0xFF) / 255.0f;
-        float topRed = ((top >>> 16) & 0xFF) / 255.0f;
-        float topGreen = ((top >>> 8) & 0xFF) / 255.0f;
-        float topBlue = (top & 0xFF) / 255.0f;
-        float bottomAlpha = ((bottom >>> 24) & 0xFF) / 255.0f;
-        float bottomRed = ((bottom >>> 16) & 0xFF) / 255.0f;
-        float bottomGreen = ((bottom >>> 8) & 0xFF) / 255.0f;
-        float bottomBlue = (bottom & 0xFF) / 255.0f;
-        vertex(x0, y0, -1.0f, -1.0f, topRed, topGreen, topBlue, topAlpha);
-        vertex(x1, y0, -1.0f, -1.0f, topRed, topGreen, topBlue, topAlpha);
-        vertex(x1, y1, -1.0f, -1.0f, bottomRed, bottomGreen, bottomBlue, bottomAlpha);
-        vertex(x0, y0, -1.0f, -1.0f, topRed, topGreen, topBlue, topAlpha);
-        vertex(x1, y1, -1.0f, -1.0f, bottomRed, bottomGreen, bottomBlue, bottomAlpha);
-        vertex(x0, y1, -1.0f, -1.0f, bottomRed, bottomGreen, bottomBlue, bottomAlpha);
-    }
-
-    private void drawText(String text, float x, float y, float scale, int color) {
-        float advance = BitmapFont.advance(scale);
-        float glyphHeight = BitmapFont.height(scale);
-        float uScale = 1.0f / BitmapFont.ATLAS_WIDTH;
-        float vScale = 1.0f / BitmapFont.ATLAS_HEIGHT;
-        float cursor = x;
-        for (int index = 0; index < text.length(); index++) {
-            char character = text.charAt(index);
-            if (character == ' ') {
-                cursor += advance;
-                continue;
-            }
-            float u0 = BitmapFont.cellX(character) * uScale;
-            float v0 = BitmapFont.cellY(character) * vScale;
-            float u1 = (BitmapFont.cellX(character) + BitmapFont.GLYPH_WIDTH) * uScale;
-            float v1 = (BitmapFont.cellY(character) + BitmapFont.GLYPH_HEIGHT) * vScale;
-            float x0 = cursor;
-            float x1 = cursor + BitmapFont.GLYPH_WIDTH * scale;
-            float y0 = y;
-            float y1 = y + glyphHeight;
-            texturedQuad(x0, y0, x1, y1, u0, v0, u1, v1, color);
-            cursor += advance;
-        }
-    }
-
-    private void rect(float x0, float y0, float x1, float y1, int color) {
-        float alpha = ((color >>> 24) & 0xFF) / 255.0f;
-        float red = ((color >>> 16) & 0xFF) / 255.0f;
-        float green = ((color >>> 8) & 0xFF) / 255.0f;
-        float blue = (color & 0xFF) / 255.0f;
-        vertex(x0, y0, -1.0f, -1.0f, red, green, blue, alpha);
-        vertex(x1, y0, -1.0f, -1.0f, red, green, blue, alpha);
-        vertex(x1, y1, -1.0f, -1.0f, red, green, blue, alpha);
-        vertex(x0, y0, -1.0f, -1.0f, red, green, blue, alpha);
-        vertex(x1, y1, -1.0f, -1.0f, red, green, blue, alpha);
-        vertex(x0, y1, -1.0f, -1.0f, red, green, blue, alpha);
-    }
-
-    private void texturedQuad(float x0, float y0, float x1, float y1,
-            float u0, float v0, float u1, float v1, int color) {
-        float alpha = ((color >>> 24) & 0xFF) / 255.0f;
-        float red = ((color >>> 16) & 0xFF) / 255.0f;
-        float green = ((color >>> 8) & 0xFF) / 255.0f;
-        float blue = (color & 0xFF) / 255.0f;
-        vertex(x0, y0, u0, v0, red, green, blue, alpha);
-        vertex(x1, y0, u1, v0, red, green, blue, alpha);
-        vertex(x1, y1, u1, v1, red, green, blue, alpha);
-        vertex(x0, y0, u0, v0, red, green, blue, alpha);
-        vertex(x1, y1, u1, v1, red, green, blue, alpha);
-        vertex(x0, y1, u0, v1, red, green, blue, alpha);
-    }
-
-    private void quad(float x1, float y1, float x2, float y2, float width, int color) {
-        float dx = x2 - x1;
-        float dy = y2 - y1;
-        float length = (float) Math.sqrt(dx * dx + dy * dy);
-        if (length < 0.001f) {
-            return;
-        }
-        float half = Math.max(1.0f, width) * 0.5f;
-        float nx = -dy / length * half;
-        float ny = dx / length * half;
-        float ax = x1 + nx;
-        float ay = y1 + ny;
-        float bx = x2 + nx;
-        float by = y2 + ny;
-        float cx = x2 - nx;
-        float cy = y2 - ny;
-        float ex = x1 - nx;
-        float ey = y1 - ny;
-        float alpha = ((color >>> 24) & 0xFF) / 255.0f;
-        float red = ((color >>> 16) & 0xFF) / 255.0f;
-        float green = ((color >>> 8) & 0xFF) / 255.0f;
-        float blue = (color & 0xFF) / 255.0f;
-        vertex(ax, ay, -1.0f, -1.0f, red, green, blue, alpha);
-        vertex(bx, by, -1.0f, -1.0f, red, green, blue, alpha);
-        vertex(cx, cy, -1.0f, -1.0f, red, green, blue, alpha);
-        vertex(ax, ay, -1.0f, -1.0f, red, green, blue, alpha);
-        vertex(cx, cy, -1.0f, -1.0f, red, green, blue, alpha);
-        vertex(ex, ey, -1.0f, -1.0f, red, green, blue, alpha);
-    }
-
-    private void vertex(float x, float y, float u, float v,
-            float red, float green, float blue, float alpha) {
-        if (vertices.position() + FLOATS_PER_VERTEX > vertices.capacity()) {
-            return;
-        }
-        vertices.put(x).put(y).put(u).put(v).put(red).put(green).put(blue).put(alpha);
-    }
-
+    /** Runs on the game thread, the thread that created the window. */
     private void destroy() {
         try {
-            if (window != 0L) {
-                GLFW.glfwMakeContextCurrent(0L);
-                if (program != 0) {
-                    GL20.glDeleteProgram(program);
-                }
-                if (vertexBuffer != 0) {
-                    GL15.glDeleteBuffers(vertexBuffer);
-                }
-                if (vertexArray != 0) {
-                    GL30.glDeleteVertexArrays(vertexArray);
-                }
-                if (fontTexture != 0) {
-                    GL11.glDeleteTextures(fontTexture);
-                }
-                program = 0;
-                vertexBuffer = 0;
-                vertexArray = 0;
-                fontTexture = 0;
-                GLFW.glfwDestroyWindow(window);
-                window = 0L;
+            Win32LayeredWindow layered = window;
+            window = null;
+            if (layered != null) {
+                layered.destroy();
             }
         } catch (Throwable t) {
             Bl.reportFailure("ESP overlay teardown", t);
         } finally {
-            windowShown = false;
-            System.out.println("[Bald ESP] overlay window destroyed");
+            guiShowing = false;
+            AgentLog.info("[Bald ESP] overlay window destroyed");
         }
     }
 }

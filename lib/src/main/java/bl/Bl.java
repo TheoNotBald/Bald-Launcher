@@ -1,7 +1,9 @@
 package bl;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Properties;
 import java.util.Set;
 import java.util.TreeSet;
@@ -38,11 +40,17 @@ import bl.module.combat.AutoClicker;
 import bl.module.combat.Criticals;
 import bl.module.combat.KillAura;
 import bl.module.combat.Hitboxes;
+import bl.module.combat.MaceDMG;
+import bl.module.combat.MaceKill;
 import bl.module.combat.Reach;
+import bl.module.combat.ShieldImportance;
 import bl.module.combat.TriggerBot;
 import bl.module.combat.Velocity;
 import bl.module.movement.Flight;
 import bl.module.movement.AirJump;
+import bl.module.movement.ElytraSpeed;
+import bl.module.movement.NoClip;
+import bl.module.movement.Scaffold;
 import bl.module.movement.AntiWeb;
 import bl.module.movement.AutoSwim;
 import bl.module.movement.FastLadder;
@@ -65,8 +73,10 @@ import bl.module.player.AutoFish;
 import bl.module.player.AutoLoot;
 import bl.module.player.AutoTool;
 import bl.module.player.AutoTotem;
+import bl.module.player.FastEat;
 import bl.module.player.KeyHoldModule;
 import bl.module.render.ESP;
+import bl.module.render.GhostLog;
 import bl.module.render.ItemESP;
 import bl.module.render.BlockESP;
 import bl.module.render.Nametags;
@@ -77,6 +87,7 @@ import bl.module.world.AutoMine;
 import bl.module.world.AutoReplant;
 import bl.module.world.SpeedMine;
 import bl.module.world.TreeFeller;
+import bl.module.misc.PingSpoof;
 import bl.mc.Reflect;
 import bl.mc.Types;
 import bl.render.EspOverlay;
@@ -88,6 +99,9 @@ import bl.ui.ClickGui;
 public final class Bl {
 
     public static volatile boolean debug = Boolean.getBoolean("lib.debug");
+
+    /** True after {@code /baldclient destroy}: every hook becomes a vanilla no-op. */
+    private static volatile boolean destroyed;
 
     private static Bl instance;
 
@@ -102,6 +116,7 @@ public final class Bl {
     private boolean configurationLoaded;
     private String activeProfile = "default";
     private boolean rightShiftDown;
+    private boolean pendingForeignMenu;
     private boolean menuKeyFailureReported;
     private Method glfwGetKey;
 
@@ -124,6 +139,11 @@ public final class Bl {
 
     public static Bl get() {
         return instance;
+    }
+
+    /** True once the client has been destroyed for this game session. */
+    public static boolean isDestroyed() {
+        return destroyed;
     }
 
     public static void attach(Patcher patcher) {
@@ -162,20 +182,170 @@ public final class Bl {
         reportFailure("Agent", throwable);
     }
 
+    /** Prints a client-side chat line; no packet is sent for it. */
+    public static void chat(String message) {
+        try {
+            Object minecraft = Reflect.instance();
+            if (minecraft == null) {
+                return;
+            }
+            Object hud = Reflect.fieldOfType(minecraft, "net/minecraft/client/gui/hud/InGameHud");
+            if (hud == null) {
+                hud = Reflect.getField(minecraft, "inGameHud");
+            }
+            Object chat = hud == null ? null : Reflect.call(hud, "getChatHud");
+            Class<?> text = Types.find("net/minecraft/text/Text");
+            Object component = text == null ? null : Reflect.call(text, "literal", message);
+            if (chat != null && component != null) {
+                Reflect.invoke(chat, "addMessage", component);
+            }
+        } catch (Throwable t) {
+            reportFailure("Client chat output", t);
+        }
+    }
+
+    /**
+     * Entry point for the outgoing-chat hook. Returning true cancels the packet.
+     * {@code command} is true when the message came from ChatScreen's slash path,
+     * which has already stripped the leading slash; it is restored here so
+     * {@link ClientCommands} sees the same text a player typed.
+     */
+    public static boolean handleChatCommand(String message, boolean command) {
+        String text = command && message != null && !message.startsWith("/")
+                ? "/" + message
+                : message;
+        try {
+            return ClientCommands.handle(text);
+        } catch (Throwable t) {
+            reportFailure("Client chat command", t);
+            return text != null
+                    && text.trim().toLowerCase(Locale.ROOT).startsWith("/baldclient");
+        }
+    }
+
+    /** Entry point for the position-correction hook; true drops the setback. */
+    public static boolean cancelPositionSetback() {
+        if (destroyed) {
+            return false;
+        }
+        try {
+            bl.module.movement.NoClip noClip = bl.module.movement.NoClip.INSTANCE;
+            return noClip != null && noClip.enabled && noClip.ignoresSetbacks();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** Entry point for the keep-alive handler hook; true cancels the vanilla reply. */
+    public static boolean onKeepAlive(Object listener, Object packet) {
+        if (destroyed) {
+            return false;
+        }
+        try {
+            PingSpoof spoof = PingSpoof.INSTANCE;
+            return spoof != null && spoof.enabled && spoof.onKeepAlive(listener, packet);
+        } catch (Throwable t) {
+            reportFailure("PingSpoof keep-alive", t);
+            return false;
+        }
+    }
+
+    /** Entry point for the DeltaTracker$Timer.advanceTime return hook. */
+    public static int scaleTimerTicks(int ticks) {
+        if (destroyed) {
+            return ticks;
+        }
+        Timer timer = Timer.INSTANCE;
+        return timer == null ? ticks : timer.scaleTicks(ticks);
+    }
+
+    /** Right Shift is consumed by the agent before any other key handler sees it. */
+    public static boolean isMenuKey(int key) {
+        return !destroyed && key == 344;
+    }
+
+    /**
+     * Entry point for the Minecraft.setScreen parameter hook. Publishes the
+     * screen event vanilla code would have missed and swaps a foreign ClickGui
+     * for nothing, so Bald's dashboard opens instead of Meteor's or
+     * OneClient's.
+     */
+    public static Object redirectScreen(Object screen) {
+        if (!destroyed && instance != null) {
+            try {
+                instance.bus.post(new SetScreenEvent(screen));
+            } catch (Throwable t) {
+                fault(t);
+            }
+        }
+        return interceptScreen(screen) ? null : screen;
+    }
+
+    /**
+     * Called before Minecraft applies a new screen. A Meteor/OneClient ClickGui
+     * is swallowed and Bald's dashboard is requested instead, so their menu
+     * button or Right Shift binding can never cover the Bald menu.
+     */
+    public static boolean interceptScreen(Object screen) {
+        if (destroyed || instance == null || screen == null) {
+            return false;
+        }
+        try {
+            String name = screen.getClass().getName().toLowerCase(Locale.ROOT);
+            if (name.startsWith("bl.")) {
+                return false;
+            }
+            boolean foreign = name.contains("meteor") || name.contains("oneclient");
+            boolean menu = name.contains("gui") || name.contains("screen")
+                    || name.contains("click");
+            if (!foreign || !menu) {
+                return false;
+            }
+            instance.pendingForeignMenu = true;
+            AgentLog.info("[Bald Agent] Foreign ClickGUI blocked, opening Bald menu: " + name);
+            return true;
+        } catch (Throwable t) {
+            reportFailure("ClickGUI priority", t);
+            return false;
+        }
+    }
+
+    /** Defers opening the dashboard to the next tick, after the chat screen closes. */
+    public static void requestMenu() {
+        if (!destroyed && instance != null) {
+            instance.pendingForeignMenu = true;
+        }
+    }
+
+    private void openPendingMenu() {
+        if (destroyed || !pendingForeignMenu) {
+            return;
+        }
+        pendingForeignMenu = false;
+        if (gui.isOpen() || minecraft == null) {
+            return;
+        }
+        try {
+            gui.toggle(minecraft, bl.mc.RuntimeMappings.namespace());
+        } catch (Throwable t) {
+            fault(t);
+        }
+    }
+
     private static final java.util.Map<String, Integer> traceBudget =
             new java.util.concurrent.ConcurrentHashMap<>();
 
     public static void reportFailure(String source, Throwable throwable) {
-        System.err.println("[Bald Agent] " + source + " failed: " + throwable);
+        AgentLog.error("[Bald Agent] " + source + " failed: " + throwable);
         if (debug) {
-            throwable.printStackTrace(System.err);
+            AgentLog.printStackTrace(throwable);
             return;
         }
         // Enough of a trace to locate a fault without flooding the log when a
         // per-frame path fails every frame.
         int printed = traceBudget.merge(source, 1, Integer::sum);
         if (printed <= 3) {
-            throwable.printStackTrace(System.err);
+            AgentLog.printStackTrace(throwable);
         }
     }
 
@@ -218,18 +388,22 @@ public final class Bl {
     }
 
     private void register() {
-        add(new KillAura(), new Reach(), new Hitboxes(), new Velocity(), new AutoClicker(), new Criticals(), new TriggerBot(),
-                new AimAssist(), new AutoWeapon(), new AutoShield(), new BowAim());
+        add(new KillAura(), new Reach(), new Hitboxes(), new MaceKill(), new MaceDMG(), new Velocity(),
+                new AutoClicker(), new Criticals(), new TriggerBot(),
+                new AimAssist(), new AutoWeapon(), new AutoShield(), new ShieldImportance(), new BowAim());
         add(new Sprint(), new Step(), new NoFall(), new Speed(), new Flight(), new LongJump(), new SafeWalk(),
                 new Timer(), new AirJump(), new NoJumpDelay(), new Spider(), new ReverseStep(),
-                new NoSlow(), new AutoSwim(), new FastLadder(), new AntiWeb());
+                new NoSlow(), new AutoSwim(), new FastLadder(), new AntiWeb(),
+                new Scaffold(), new NoClip(), new ElytraSpeed());
         add(new AutoRespawn(), new FastPlace());
-        add(new AutoEat(), new AutoTool(), new AutoArmor(), new AutoTotem(), new AutoFish(), new AutoLoot());
+        add(new AutoEat(), new FastEat(), new AutoTool(), new AutoArmor(), new AutoTotem(),
+                new AutoFish(), new AutoLoot());
         add(new FastBreak(), new SpeedMine(), new AutoMine(), new AutoFarm(), new TreeFeller(), new AutoReplant(),
                 new KeyHoldModule("AutoWalk", "keyUp"),
                 new KeyHoldModule("AutoJump", "keyJump"), new KeyHoldModule("HoldSneak", "keyShift"),
                 new KeyHoldModule("HoldSprint", "keySprint"), new KeyHoldModule("HoldUse", "keyUse"));
-        add(new ESP(), new Tracers(), new Nametags(), new ItemESP(), new BlockESP());
+        add(new ESP(), new Tracers(), new Nametags(), new ItemESP(), new BlockESP(), new GhostLog());
+        add(new PingSpoof());
 
         bus.subscribe(SetScreenEvent.class, event -> {
             if (event.screen == null) {
@@ -245,10 +419,13 @@ public final class Bl {
     }
 
     public static void tick() {
+        if (destroyed) {
+            return;
+        }
         try {
             if (instance == null) {
                 init();
-                System.out.println("[Bald Agent] Initialized " + instance.modules.size()
+                AgentLog.info("[Bald Agent] Initialized " + instance.modules.size()
                         + " modules in the game classloader from build " + buildStamp());
             }
             instance.minecraft = bl.mc.Reflect.instance();
@@ -258,6 +435,8 @@ public final class Bl {
             instance.pollMenuKey();
             instance.rotations.tick();
             instance.gui.tick();
+            ClientCommands.installCommandEntry();
+            instance.openPendingMenu();
             for (Module module : new ArrayList<>(instance.modules)) {
                 if (!module.enabled) {
                     continue;
@@ -277,7 +456,7 @@ public final class Bl {
     }
 
     public static void postTick() {
-        if (instance == null) {
+        if (destroyed || instance == null) {
             return;
         }
         for (Module module : new ArrayList<>(instance.modules)) {
@@ -296,7 +475,7 @@ public final class Bl {
     }
 
     public static void setScreen(Object screen) {
-        if (instance == null) {
+        if (destroyed || instance == null) {
             return;
         }
         try {
@@ -307,6 +486,9 @@ public final class Bl {
     }
 
     public static void attack(Object player, Object target) {
+        if (destroyed) {
+            return;
+        }
         try {
             instance.bus.post(new AttackEvent(target));
         } catch (Throwable t) {
@@ -315,6 +497,13 @@ public final class Bl {
     }
 
     public static void attackIntercept(Object gameMode, Object player, Object target) {
+        if (destroyed) {
+            if (gameMode == null
+                    || !bl.mc.Reflect.invoke(gameMode, "bald$originalAttack", player, target)) {
+                throw new IllegalStateException("Could not invoke original Minecraft attack method");
+            }
+            return;
+        }
         if (instance != null) {
             boolean queuedCritical = false;
             for (Module module : instance.modules) {
@@ -333,13 +522,60 @@ public final class Bl {
                     && reach.onAttack(target instanceof net.minecraft.entity.Entity entity ? entity : null)) {
                 return;
             }
+            net.minecraft.entity.Entity maceTarget = target instanceof net.minecraft.entity.Entity entity
+                    ? entity : null;
+            MaceKill maceKill = MaceKill.INSTANCE;
+            MaceDMG maceDmg = MaceDMG.INSTANCE;
+            boolean killEnabled = maceKill != null && maceKill.enabled;
+            boolean damageEnabled = maceDmg != null && maceDmg.enabled;
+            // Both modules spoof the same fall distance, so the taller of the
+            // two wins and the climb is sent once. MaceDMG used to be skipped
+            // whenever MaceKill was on, which made its multiplier do nothing.
+            if (maceTarget != null && (killEnabled || damageEnabled)) {
+                int height = 0;
+                if (killEnabled) {
+                    height = Math.max(height, maceKill.spoofHeight(player));
+                }
+                if (damageEnabled) {
+                    height = Math.max(height, maceDmg.spoofHeight(player));
+                }
+                if (height > 0) {
+                    MaceKill.spoofFall(player, height);
+                }
+            }
         }
         if (gameMode == null || !bl.mc.Reflect.invoke(gameMode, "bald$originalAttack", player, target)) {
             throw new IllegalStateException("Could not invoke original Minecraft attack method");
         }
     }
 
+    /**
+     * Entry point for the use-item hook. A main-hand trident is sent as an
+     * offhand use while ShieldImportance is on, so the shield comes up and the
+     * throw never starts; the use packet is sent inside the call it replaces.
+     */
+    public static Object useItemIntercept(Object gameMode, Object player, Object hand) {
+        try {
+            ShieldImportance shield = ShieldImportance.INSTANCE;
+            if (!destroyed && shield != null && shield.takesPriority(player, hand)) {
+                Class<?> hands = Types.find("net/minecraft/world/InteractionHand");
+                Object offHand = hands == null ? null : Reflect.call(hands, "valueOf", "OFF_HAND");
+                Object result = offHand == null ? null
+                        : Reflect.call(gameMode, "bald$originalUseItem", player, offHand);
+                if (result != null) {
+                    return result;
+                }
+            }
+        } catch (Throwable t) {
+            reportFailure("ShieldImportance", t);
+        }
+        return Reflect.call(gameMode, "bald$originalUseItem", player, hand);
+    }
+
     public static void useItemOn(Object mode, Object player, Object hand, Object hit) {
+        if (destroyed) {
+            return;
+        }
         try {
             instance.bus.post(new UseItemEvent(hand, hit));
         } catch (Throwable t) {
@@ -348,6 +584,9 @@ public final class Bl {
     }
 
     public static boolean onSendFromListener(Object listener, Object packet) {
+        if (destroyed) {
+            return false;
+        }
         try {
             instance.connection = bl.mc.Reflect.connectionOf(listener);
             if (nudgeNoFall(packet)) {
@@ -411,6 +650,9 @@ public final class Bl {
     }
 
     public static void onPositionSetback() {
+        if (destroyed) {
+            return;
+        }
         try {
             NoFall noFall = NoFall.INSTANCE;
             Object player = bl.mc.Reflect.player();
@@ -434,6 +676,9 @@ public final class Bl {
     }
 
     public static boolean onSendFromConnection(Object connection, Object packet) {
+        if (destroyed) {
+            return false;
+        }
         try {
             SendPacketEvent event = new SendPacketEvent(connection, packet);
             instance.bus.post(event);
@@ -446,7 +691,7 @@ public final class Bl {
 
     public static void onReceiveMotion(Object packet) {
         try {
-            if (instance != null && packet != null) {
+            if (!destroyed && instance != null && packet != null) {
                 instance.bus.post(new ReceiveMotionEvent(packet));
             }
         } catch (Throwable t) {
@@ -455,6 +700,9 @@ public final class Bl {
     }
 
     public static void onSendPosition() {
+        if (destroyed) {
+            return;
+        }
         try {
             SendPositionEvent event = new SendPositionEvent();
             instance.bus.post(event);
@@ -465,7 +713,7 @@ public final class Bl {
 
     public static void renderLevel(Object renderer, Object tickCounter, Object camera,
             Object positionMatrix, Object projectionMatrix) {
-        if (instance == null || renderer == null) {
+        if (destroyed || instance == null || renderer == null) {
             return;
         }
         try {
@@ -483,7 +731,7 @@ public final class Bl {
     }
 
     public static void renderScreen(Object renderer) {
-        if (instance == null) {
+        if (destroyed || instance == null) {
             return;
         }
         try {
@@ -500,7 +748,7 @@ public final class Bl {
     public static Object hitbox(Object box, Object entity) {
         try {
             Hitboxes hitboxes = Hitboxes.INSTANCE;
-            if (hitboxes == null || box == null) {
+            if (destroyed || hitboxes == null || box == null) {
                 return box;
             }
             return hitboxes.expand(box, entity);
@@ -512,7 +760,7 @@ public final class Bl {
 
     public static boolean scrollMenu(Object screen, double mouseX, double mouseY,
             double horizontal, double vertical) {
-        if (instance == null) {
+        if (destroyed || instance == null) {
             return false;
         }
         try {
@@ -523,15 +771,34 @@ public final class Bl {
         }
     }
 
+    /**
+     * True while a Minecraft screen owns the keyboard: chat, the pause menu, an
+     * inventory, a sign, the agent's own dashboard. Movement is cancelled on
+     * those screens, so a key press there is text or a menu action and must not
+     * reach the module keybinds. A missing screen field reads as "no screen"
+     * rather than blocking every keybind forever.
+     */
+    private static boolean screenOpen() {
+        Object game = Reflect.instance();
+        if (game == null) {
+            return false;
+        }
+        return bl.mc.Reflect.getField(game, "currentScreen") != null;
+    }
+
     public static void onKey(Object source, int keyCode, int action, int namespace) {
         try {
-            if (instance == null || action != 1) {
+            if (destroyed || instance == null || action != 1) {
                 return;
             }
             if (keyCode == 344) {
                 return;
             }
-            if (instance.gui.isOpen()) {
+            // Chat, the pause menu, an inventory, a sign: every screen that
+            // owns the keyboard also cancels movement, so a key press there is
+            // text or a menu action and must never toggle a module. This also
+            // covers the agent's own dashboard, which is a screen too.
+            if (screenOpen()) {
                 return;
             }
             if (keyCode == OVERLAY_TOGGLE_KEY) {
@@ -556,7 +823,7 @@ public final class Bl {
         try {
             EspScene.get().toggleOverlay();
             String status = EspScene.get().overlayStatus();
-            System.out.println("[Bald Agent] ESP " + status);
+            AgentLog.info("[Bald Agent] ESP " + status);
             Object minecraft = Reflect.instance();
             Object hud = minecraft == null ? null : Reflect.getField(minecraft, "inGameHud");
             Class<?> text = Types.find("net/minecraft/text/Text");
@@ -570,6 +837,9 @@ public final class Bl {
     }
 
     private void pollMenuKey() {
+        if (destroyed) {
+            return;
+        }
         try {
             Object window = bl.mc.Reflect.call(minecraft, "getWindow");
             if (window == null) {
@@ -590,7 +860,7 @@ public final class Bl {
             // open over chat, the pause menu, or any other player screen.
             if (pressed && !rightShiftDown
                     && (currentScreen == null || gui.isOpen())) {
-                System.out.println("[Bald Agent] Right Shift received by agent");
+                AgentLog.info("[Bald Agent] Right Shift received by agent");
                 gui.toggle(minecraft, bl.mc.RuntimeMappings.namespace());
             }
             rightShiftDown = pressed;
@@ -637,12 +907,22 @@ public final class Bl {
      */
     public static boolean renderMenuOverlay(Object screen, Object graphics,
             int mouseX, int mouseY, float delta) {
-        if (instance == null) {
+        if (destroyed || instance == null) {
             return false;
         }
         EspOverlay overlay = EspOverlay.get();
-        if (!overlay.isActive() || !overlay.passthroughSupported()) {
+        if (!overlay.canHost()) {
             return false;
+        }
+        if (!overlay.passthroughSupported()) {
+            // The window is created on the game thread, the thread this runs on.
+            // Creating it here means the very first dashboard frame is hosted
+            // by the overlay instead of being drawn in Minecraft's framebuffer,
+            // which is the one-frame flash seen when the menu opens.
+            overlay.start();
+            if (!overlay.passthroughSupported()) {
+                return false;
+            }
         }
         int[] size = instance.gui.screenSize(screen);
         if (size[0] <= 0 || size[1] <= 0) {
@@ -658,7 +938,11 @@ public final class Bl {
                 instance.gui.setRecording(false);
             }
             overlay.submitGui(record.end());
-            return true;
+            // Always suppress the framebuffer while the overlay can host the
+            // GUI: a single in-game frame of the dashboard is a frame Discord
+            // and Medal record. The screen keeps receiving every mouse and key
+            // event because the overlay window is click-through.
+            return overlay.externalPreferred();
         } catch (Throwable t) {
             record.end();
             fault(t);
@@ -667,31 +951,31 @@ public final class Bl {
     }
 
     public static void renderMenu(Object screen, Object graphics, int mouseX, int mouseY, float delta) {
-        if (instance != null) {
+        if (!destroyed && instance != null) {
             instance.gui.render(screen, graphics, mouseX, mouseY, delta);
         }
     }
 
     public static void clickMenu(Object screen, Object event) {
-        if (instance != null) {
+        if (!destroyed && instance != null) {
             instance.gui.click(screen, event);
         }
     }
 
     public static boolean dragMenu(Object screen, Object event) {
-        return instance != null && instance.gui.mouseDragged(event);
+        return !destroyed && instance != null && instance.gui.mouseDragged(event);
     }
 
     public static boolean releaseMenu(Object screen, Object event) {
-        return instance != null && instance.gui.mouseReleased();
+        return !destroyed && instance != null && instance.gui.mouseReleased();
     }
 
     public static boolean keyMenu(Object screen, Object event) {
-        return instance != null && instance.gui.keyPressed(event);
+        return !destroyed && instance != null && instance.gui.keyPressed(event);
     }
 
     public static void saveConfiguration() {
-        if (instance != null) {
+        if (!destroyed && instance != null) {
             instance.persistConfiguration();
         }
     }
@@ -704,6 +988,66 @@ public final class Bl {
             module.disable();
         }
         instance.rotations.reset();
+    }
+
+    /**
+     * Permanently shuts the client down for this game session. Every hook entry
+     * point becomes a vanilla no-op, all modules are disabled, keybinds are
+     * cleared and the dashboard and ESP overlay windows are closed, so nothing
+     * can open, draw or send until Minecraft is restarted.
+     */
+    public static synchronized void destroy() {
+        if (destroyed) {
+            return;
+        }
+        Bl current = instance;
+        if (current != null) {
+            for (Module module : new ArrayList<>(current.modules)) {
+                try {
+                    module.disable();
+                } catch (Throwable error) {
+                    AgentLog.error("[Bald Agent] Could not disable " + module.name + " during destroy");
+                    AgentLog.printStackTrace(error);
+                }
+                module.keybind = 0;
+            }
+            current.active = null;
+            current.pendingForeignMenu = false;
+            current.rightShiftDown = false;
+            current.rotations.reset();
+            try {
+                current.gui.close();
+            } catch (Throwable error) {
+                AgentLog.error("[Bald Agent] Could not close the module dashboard during destroy");
+                AgentLog.printStackTrace(error);
+            }
+            AgentLog.info("[Bald Agent] Destroyed for this session; all hooks are inert");
+        }
+        try {
+            EspOverlay.get().submitGui(null);
+            EspOverlay.get().shutdown();
+        } catch (Throwable error) {
+            AgentLog.error("[Bald Agent] Could not close the ESP overlay during destroy");
+            AgentLog.printStackTrace(error);
+        }
+        ClientCommands.removeCommandEntry();
+        destroyed = true;
+        actionBar("\u00a7cBald Client off until restart");
+    }
+
+    /** Short action-bar status that cannot linger in chat after a destroy. */
+    private static void actionBar(String message) {
+        try {
+            Object minecraft = Reflect.instance();
+            Object hud = minecraft == null ? null : Reflect.getField(minecraft, "inGameHud");
+            Class<?> text = Types.find("net/minecraft/text/Text");
+            Object component = text == null ? null : Reflect.call(text, "literal", message);
+            if (hud != null && component != null) {
+                Reflect.invoke(hud, "setOverlayMessage", component, false);
+            }
+        } catch (Throwable ignored) {
+            // The client is already inert; a missing action bar must not revive it.
+        }
     }
 
     public static void reloadConfiguration() {
@@ -879,6 +1223,7 @@ public final class Bl {
             case ENUM -> setting.getEnum();
             case COLOR -> Integer.toString(setting.getColor());
             case KEY -> Integer.toString(setting.getKey());
+            case LIST -> String.join(",", setting.getSelection());
         };
     }
 
@@ -891,6 +1236,9 @@ public final class Bl {
                 case ENUM -> setting.setEnum(value);
                 case COLOR -> setting.setColor(Integer.parseInt(value));
                 case KEY -> setting.setKey(Integer.parseInt(value));
+                case LIST -> setting.setSelection(Arrays.stream(value.split(","))
+                        .filter(part -> !part.isBlank())
+                        .toList());
             }
         } catch (IllegalArgumentException error) {
             reportInvalidSetting(key, value, error);
@@ -898,9 +1246,9 @@ public final class Bl {
     }
 
     private void reportInvalidSetting(String key, String value, IllegalArgumentException error) {
-        System.err.println("[Bald Agent] Ignoring invalid config value for " + key + ": " + value);
+        AgentLog.error("[Bald Agent] Ignoring invalid config value for " + key + ": " + value);
         if (debug) {
-            error.printStackTrace(System.err);
+            AgentLog.printStackTrace(error);
         }
     }
 
@@ -916,7 +1264,7 @@ public final class Bl {
 
     public static void toggleModule(int index) {
         try {
-            if (instance != null && index >= 0 && index < instance.modules.size()) {
+            if (!destroyed && instance != null && index >= 0 && index < instance.modules.size()) {
                 instance.modules.get(index).toggle();
                 saveConfiguration();
             }
@@ -933,6 +1281,9 @@ public final class Bl {
     }
 
     public static void blockQuery(Object level, Object pos) {
+        if (destroyed) {
+            return;
+        }
         try {
             instance.bus.post(new BlockQueryEvent(level, pos));
         } catch (Throwable t) {
@@ -945,6 +1296,9 @@ public final class Bl {
      * still executing, before Entity#move consumes the cobweb multiplier.
      */
     public static void stuckInBlock(Object entity, Object state) {
+        if (destroyed) {
+            return;
+        }
         AntiWeb antiWeb = AntiWeb.INSTANCE;
         if (antiWeb == null || !antiWeb.enabled) {
             return;
@@ -957,6 +1311,9 @@ public final class Bl {
     }
 
     public static void eyeHeight(Object entity) {
+        if (destroyed) {
+            return;
+        }
         try {
             instance.bus.post(new EyeHeightEvent(entity));
         } catch (Throwable t) {
@@ -965,6 +1322,9 @@ public final class Bl {
     }
 
     public static void overlayMessage(Object gui, Object text, boolean animate) {
+        if (destroyed) {
+            return;
+        }
         try {
             instance.gui.overlayMessage();
         } catch (Throwable t) {

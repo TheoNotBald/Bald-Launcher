@@ -4,50 +4,58 @@ import bl.module.Category;
 import bl.module.Module;
 import bl.module.Setting;
 
+/**
+ * Scales the number of client ticks the game loop runs per frame.
+ *
+ * <p>The old implementation wrote {@code DeltaTracker$Timer.msPerTick}, a final
+ * field that the JIT can constant-fold, and it looked for a {@code Timer} typed
+ * field on {@code Minecraft} even though that field is typed as the
+ * {@code DeltaTracker} interface. This version leaves the timer alone and scales
+ * the integer returned by {@code advanceTime} through a bytecode hook, so 1 is
+ * exactly vanilla and 2 runs two vanilla ticks per vanilla tick.</p>
+ */
 public final class Timer extends Module {
 
+    public static Timer INSTANCE;
+
     private final Setting speed = setting(Setting.decimal("Speed", 1.00, 0.0, 20.0));
-    private Float originalTickLength;
+    private double carry;
 
     public Timer() {
         super("Timer", Category.WORLD);
+        INSTANCE = this;
     }
 
     @Override
     protected void onTick() {
-        Object mc = bl.mc.Reflect.instance();
-        if (mc == null) {
-            return;
+    }
+
+    /** Called from the DeltaTracker$Timer.advanceTime return hook. */
+    public int scaleTicks(int ticks) {
+        if (!enabled) {
+            carry = 0.0;
+            return ticks;
         }
-        Object timer = bl.mc.Reflect.fieldOfType(mc, "net/minecraft/client/DeltaTracker$Timer");
-        if (timer == null) {
-            return;
+        double multiplier = speed.getDouble();
+        if (multiplier <= 0.0 || Math.abs(multiplier - 1.0) < 0.0001) {
+            carry = 0.0;
+            return ticks;
         }
-        Object current = bl.mc.Reflect.getField(timer, "msPerTick");
-        if (current instanceof Number number) {
-            if (originalTickLength == null) {
-                originalTickLength = number.floatValue();
-            }
-            double multiplier = speed.getDouble();
-            float target = multiplier == 0.0 ? Float.MAX_VALUE : (float) (50.0 / multiplier);
-            if (Math.abs(number.doubleValue() - target) > 0.01) {
-                if (!bl.mc.Reflect.setField(timer, "msPerTick", target)) {
-                    throw new IllegalStateException("Could not update client tick length");
-                }
-            }
-        } else {
-            throw new IllegalStateException("Could not read client tick length");
+        // Accumulate the requested tick budget in raw tick units. Keeping the
+        // residual after output (instead of multiplying the residual by the
+        // speed) also works for speeds below 1, where some raw ticks must be
+        // dropped entirely rather than rounded up every time.
+        carry += ticks * multiplier;
+        int whole = (int) Math.floor(carry);
+        carry -= whole;
+        if (carry < 0.0) {
+            carry = 0.0;
         }
+        return Math.max(0, whole);
     }
 
     @Override
     protected void onDisable() {
-        Object mc = bl.mc.Reflect.instance();
-        Object timer = bl.mc.Reflect.fieldOfType(mc, "net/minecraft/client/DeltaTracker$Timer");
-        if (timer != null && originalTickLength != null
-                && !bl.mc.Reflect.setField(timer, "msPerTick", originalTickLength)) {
-            throw new IllegalStateException("Could not restore client tick length");
-        }
-        originalTickLength = null;
+        carry = 0.0;
     }
 }

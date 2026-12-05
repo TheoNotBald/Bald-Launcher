@@ -35,6 +35,22 @@ public final class GizmoDraw {
         box(boxOf(bounds), color, width, ignoreOcclusion);
     }
 
+    /**
+     * Draws a box with a translucent fill. The caller draws the outline on top,
+     * so the same shape reads identically in the overlay and in-game paths:
+     * solid enough to see, transparent enough to see the ground through it.
+     */
+    public static void filledBox(float[] bounds, int fill, boolean ignoreOcclusion) {
+        Object style = Reflect.call(requireType("net/minecraft/client/render/DrawStyle"),
+                "filled", fill);
+        if (style == null) {
+            throw new IllegalStateException("Could not create Minecraft gizmo fill style");
+        }
+        Object properties = invokeStatic("net/minecraft/world/debug/gizmo/GizmoDrawing",
+                "box", boxOf(bounds), style);
+        configure(properties, ignoreOcclusion);
+    }
+
     public static void line(Object start, Object end, int color, float width, boolean ignoreOcclusion) {
         Object properties = invokeStatic("net/minecraft/world/debug/gizmo/GizmoDrawing",
                 "line", start, end, color, width);

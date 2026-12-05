@@ -45,6 +45,138 @@ test('notification dismiss removes its history entry and associated toast', () =
   assert.match(list.innerHTML, /No notifications yet/);
 });
 
+test('notification history avoids DOM work while its popup is closed', () => {
+  const start = html.indexOf('function renderNotifications(){');
+  const end = html.indexOf('\nfunction removeNotification(notificationId)', start);
+  assert.ok(start >= 0 && end > start, 'notification rendering handler should exist');
+
+  const list = { innerHTML: 'unchanged' };
+  let listLookups = 0;
+  const context = {
+    document: {
+      getElementById(id) {
+        if (id === 'notificationCenter') return { style: { display: 'none' } };
+        if (id === 'notificationList') {
+          listLookups += 1;
+          return list;
+        }
+        return null;
+      },
+    },
+  };
+  vm.runInNewContext(`${html.slice(start, end)}\nrenderNotifications();`, context);
+
+  assert.equal(listLookups, 0);
+  assert.equal(list.innerHTML, 'unchanged');
+});
+
+test('notification preference toggle hides active toasts without clearing history', () => {
+  const start = html.indexOf('function setNotificationToastsEnabled(enabled){');
+  const end = html.indexOf('\nfunction setNotificationToastDuration', start);
+  assert.ok(start >= 0 && end > start, 'notification visibility preference handler should exist');
+
+  const toast = {};
+  const notificationPreferences = { showToasts: true, toastDurationSeconds: 10 };
+  const history = [{ id: 'notice-1' }];
+  let persisted = 0;
+  let rendered = 0;
+  const dismissed = [];
+  const context = {
+    notificationPreferences,
+    notificationHistory: history,
+    persistNotificationPreferences: () => { persisted += 1; },
+    renderNotificationSettings: () => { rendered += 1; },
+    baldToastByNotificationId: new Map([['notice-1', toast]]),
+    dismissBaldToast: value => dismissed.push(value),
+  };
+  vm.runInNewContext(`${html.slice(start, end)}\nsetNotificationToastsEnabled(false);`, context);
+
+  assert.equal(notificationPreferences.showToasts, false);
+  assert.equal(persisted, 1);
+  assert.equal(rendered, 1);
+  assert.deepEqual(dismissed, [toast]);
+  assert.equal(history.length, 1);
+});
+
+test('notification duration preference reschedules visible toasts', () => {
+  const start = html.indexOf('function setNotificationToastDuration(value){');
+  const end = html.indexOf('\nfunction playErrorDing()', start);
+  assert.ok(start >= 0 && end > start, 'notification duration preference handler should exist');
+
+  const toast = {};
+  const notificationPreferences = { showToasts: true, toastDurationSeconds: 10 };
+  let persisted = 0;
+  let rendered = 0;
+  const scheduled = [];
+  const context = {
+    notificationPreferences,
+    persistNotificationPreferences: () => { persisted += 1; },
+    renderNotificationSettings: () => { rendered += 1; },
+    baldToastByNotificationId: new Map([['notice-1', toast]]),
+    scheduleBaldToastDismiss: value => scheduled.push(value),
+  };
+  vm.runInNewContext(`${html.slice(start, end)}\nsetNotificationToastDuration('2');`, context);
+
+  assert.equal(notificationPreferences.toastDurationSeconds, 2);
+  assert.equal(persisted, 1);
+  assert.equal(rendered, 1);
+  assert.deepEqual(scheduled, [toast]);
+});
+
+test('notification preference supports persisted short durations', () => {
+  const start = html.indexOf('const notificationPreferences = (() => {');
+  const end = html.indexOf('\nconst baldToastByNotificationId', start);
+  assert.ok(start >= 0 && end > start, 'notification preferences should be initialized');
+  const localStorage = { getItem: () => JSON.stringify({ showToasts: true, toastDurationSeconds: 1 }) };
+  const preferences = vm.runInNewContext(`${html.slice(start, end)}\nnotificationPreferences`, { localStorage });
+  assert.equal(preferences.toastDurationSeconds, 1);
+});
+
+test('toast close clicks dismiss the matching notification', () => {
+  const start = html.indexOf('function showBaldToast(');
+  const end = html.indexOf('\nwindow.alert =', start);
+  assert.ok(start >= 0 && end > start, 'toast rendering and dismiss handler should exist');
+  const listeners = {};
+  const title = { textContent: '' };
+  const message = { textContent: '' };
+  const closeButton = {};
+  const toast = {
+    className: 'bald-toast',
+    dataset: {},
+    classList: { contains: () => false },
+    innerHTML: '',
+    addEventListener: (type, callback) => { listeners[type] = callback; },
+    querySelector(selector) {
+      if (selector === '.bald-toast-copy strong') return title;
+      if (selector === '.bald-toast-copy span') return message;
+      return closeButton;
+    },
+  };
+  const stack = { appendChild() {} };
+  let dismissedId = '';
+  const context = {
+    notificationPreferences: { showToasts: true, toastDurationSeconds: 10 },
+    document: { getElementById: () => stack, createElement: () => toast },
+    window: { setTimeout() { return 1; } },
+    baldToastByNotificationId: new Map(),
+    scheduleBaldToastDismiss() {},
+    removeNotification: id => { dismissedId = id; },
+    dismissBaldToast() {},
+    playErrorDing() {},
+  };
+  vm.runInNewContext(`${html.slice(start, end)}\nshowBaldToast('Ready', 'Profile is ready.', 'info', 'notice-1');`, context);
+  let prevented = false;
+  let stopped = false;
+  listeners.click({
+    target: { closest: selector => selector === '.bald-toast-dismiss' ? closeButton : null },
+    preventDefault() { prevented = true; },
+    stopPropagation() { stopped = true; },
+  });
+  assert.equal(dismissedId, 'notice-1');
+  assert.equal(prevented, true);
+  assert.equal(stopped, true);
+});
+
 test('profile cards render profile-supplied text as escaped text', () => {
   const start = html.indexOf('function renderProfileGrid(){');
   const end = html.indexOf('\n// ---------------- New profile modal', start);

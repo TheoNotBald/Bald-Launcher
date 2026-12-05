@@ -1,5 +1,7 @@
 package bl.ui;
 
+import bl.AgentLog;
+
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -23,6 +25,8 @@ import bl.mc.RuntimeMappings;
 import bl.module.Category;
 import bl.module.Module;
 import bl.module.Setting;
+import bl.render.EspOverlay;
+import bl.render.IconCatalog;
 
 /**
  * Bald Agent's Meteor-style module menu.
@@ -71,10 +75,17 @@ public final class ClickGui {
     private int draggingRight;
     private Setting bindingSetting;
     private Module bindingModule;
+    private Setting pickerSetting;
+    private String pickerSearch = "";
+    private boolean pickerSearchFocused;
+    private double pickerScroll;
+    private int pickerTotal;
+    private List<IconCatalog.Entry> pickerResults = List.of();
     private double detailsScroll;
     private String toast = "";
     private long toastUntil;
     private boolean uiFailureReported;
+    private boolean recoverRequested;
 
     private final double[] columnScroll = new double[CATEGORIES.length + 1];
     private final boolean[] columnCollapsed = new boolean[CATEGORIES.length];
@@ -85,7 +96,7 @@ public final class ClickGui {
     }
 
     private enum ScrollTarget {
-        COLUMN, DETAILS
+        COLUMN, DETAILS, PICKER
     }
 
     private record ScrollArea(int x1, int y1, int x2, int y2,
@@ -120,11 +131,12 @@ public final class ClickGui {
                 ui.bind(menu);
             }
             resetState();
+            startOverlay();
             show(menu);
         } catch (Throwable error) {
             clearMenu();
-            System.err.println("[Bald Agent] Could not open module dashboard: " + error);
-            error.printStackTrace(System.err);
+            AgentLog.error("[Bald Agent] Could not open module dashboard: " + error);
+            AgentLog.printStackTrace(error);
         }
     }
 
@@ -132,9 +144,43 @@ public final class ClickGui {
         return menu != null && currentScreen() == menu;
     }
 
+    /**
+     * Starts the overlay window before the dashboard screen is shown. The window
+     * is created on the game thread, so the first rendered frame already has a
+     * host; without it Minecraft draws one frame of the menu itself, which is
+     * the flash seen when the menu opens.
+     */
+    private static void startOverlay() {
+        try {
+            EspOverlay overlay = EspOverlay.get();
+            if (overlay.isEnabled() && !overlay.unavailable()) {
+                overlay.start();
+            }
+        } catch (Throwable error) {
+            AgentLog.error("[Bald Agent] Could not start the dashboard overlay: " + error);
+        }
+    }
+
     public void tick() {
-        if (menu != null && currentScreen() != menu) {
-            clearMenu();
+        try {
+            if (menu != null && currentScreen() != menu) {
+                clearMenu();
+            }
+            // A generated screen can outlive its menu state when opening,
+            // drawing or closing fails. Leaving it current shows a blurred,
+            // buttonless screen that swallows input, so hand control back.
+            if (recoverRequested) {
+                recoverRequested = false;
+                close();
+                return;
+            }
+            if (menu == null && isMenuScreen(currentScreen())) {
+                show(null);
+            }
+        } catch (Throwable error) {
+            recoverRequested = false;
+            AgentLog.error("[Bald Agent] Could not recover the module dashboard: " + error);
+            AgentLog.printStackTrace(error);
         }
     }
 
@@ -142,17 +188,33 @@ public final class ClickGui {
     }
 
     public void close() {
-        if (menu == null) {
-            return;
-        }
         Object back = parent;
+        try {
+            boolean ownsScreen = menu != null && currentScreen() == menu;
+            if (!ownsScreen && !isMenuScreen(currentScreen())) {
+                // Never close a screen the agent does not own.
+                clearMenu();
+                return;
+            }
+        } catch (Throwable ignored) {
+            // Fall through: a stuck dashboard screen is worse than a forced close.
+        }
         clearMenu();
         try {
             show(back);
         } catch (Throwable error) {
-            System.err.println("[Bald Agent] Could not close module dashboard: " + error);
-            error.printStackTrace(System.err);
+            AgentLog.error("[Bald Agent] Could not close module dashboard: " + error);
+            AgentLog.printStackTrace(error);
+            try {
+                show(null);
+            } catch (Throwable fallback) {
+                AgentLog.error("[Bald Agent] Could not restore the game screen: " + fallback);
+            }
         }
+    }
+
+    private boolean isMenuScreen(Object screen) {
+        return screen != null && menuType != null && menuType.isInstance(screen);
     }
 
     /** Routes every drawing call to the overlay display list instead of the game's framebuffer. */
@@ -174,7 +236,13 @@ public final class ClickGui {
     }
 
     public void render(Object screen, Object graphics, int mouseX, int mouseY, float delta) {
-        if (menu == null || graphics == null || uiFailureReported) {
+        if (graphics == null) {
+            return;
+        }
+        if (menu == null || uiFailureReported) {
+            // Nothing can be drawn while this screen is current; ask the next
+            // tick to return to the game instead of leaving a blank blur.
+            recoverRequested = true;
             return;
         }
         try {
@@ -192,6 +260,9 @@ public final class ClickGui {
             if (detailsModule != null) {
                 drawDetails(graphics, screenWidth, screenHeight, mouseX, mouseY);
             }
+            if (pickerSetting != null) {
+                drawPicker(graphics, screenWidth, screenHeight, mouseX, mouseY);
+            }
             drawToast(graphics, layout);
         } catch (Throwable error) {
             reportFailure("render the module dashboard", error);
@@ -208,6 +279,9 @@ public final class ClickGui {
             double mouseY = ((Number) mouseYMethod.invoke(event)).doubleValue();
             if (button != 0 && button != 1) {
                 return;
+            }
+            if (pickerSetting != null) {
+                pickerSearchFocused = false;
             }
             for (int index = hits.size() - 1; index >= 0; index--) {
                 Hit hit = hits.get(index);
@@ -257,11 +331,23 @@ public final class ClickGui {
     }
 
     public boolean keyPressed(Object event) {
-        if (menu == null || keyCodeMethod == null) {
+        if (keyCodeMethod == null) {
             return false;
         }
         try {
             int key = ((Number) keyCodeMethod.invoke(event)).intValue();
+            if (menu == null) {
+                // A screen without its menu state is a dead end, so ESC has to
+                // keep working or the game stays stuck on the blank screen.
+                if (key == 256 || key == 344) {
+                    close();
+                    return true;
+                }
+                return false;
+            }
+            if (pickerSetting != null) {
+                return handlePickerKey(key);
+            }
             if (bindingModule != null || bindingSetting != null) {
                 handleBindingKey(key);
                 return true;
@@ -290,6 +376,18 @@ public final class ClickGui {
 
     public boolean scroll(Object screen, double mouseX, double mouseY, double vertical) {
         if (menu == null || vertical == 0.0) {
+            return false;
+        }
+        if (pickerSetting != null) {
+            for (ScrollArea area : scrollAreas) {
+                if (area.target != ScrollTarget.PICKER
+                        || mouseX < area.x1 || mouseX >= area.x2
+                        || mouseY < area.y1 || mouseY >= area.y2) {
+                    continue;
+                }
+                pickerScroll = clamp(pickerScroll - vertical * 26.0, 0.0, area.max);
+                return true;
+            }
             return false;
         }
         for (ScrollArea area : scrollAreas) {
@@ -595,15 +693,16 @@ public final class ClickGui {
                 panelY + headerHeight, Theme.withAlpha(0xFF000000, 80));
         ui.text(graphics, ui.fit(module.label(), panelWidth - 40), panelX + 10,
                 panelY + 7, Theme.TEXT);
+        // Swallow clicks on empty panel space before the close button is added,
+        // otherwise the full-panel hit shadows it in the reverse hit scan.
+        addHit(panelX, panelY, panelX + panelWidth, panelY + panelHeight, -1, () -> {
+        });
         int closeX1 = panelX + panelWidth - 22;
         int closeX2 = panelX + panelWidth - 7;
         boolean closeHover = inside(mouseX, mouseY, closeX1, panelY + 4, closeX2, panelY + 18);
         ui.textCentered(graphics, "x", (closeX1 + closeX2) / 2, panelY + 7,
                 closeHover ? Theme.TEXT : Theme.TEXT_SOFT);
         addHit(closeX1, panelY + 4, closeX2, panelY + 18, 0, this::closeDetails);
-        // Swallow clicks on empty panel space so they do not close the window.
-        addHit(panelX, panelY, panelX + panelWidth, panelY + panelHeight, -1, () -> {
-        });
 
         int cursor = panelY + headerHeight + 7;
         ui.text(graphics, module.enabled ? "ENABLED" : "DISABLED", panelX + 12, cursor,
@@ -726,6 +825,18 @@ public final class ClickGui {
                     updateSlider(setting, mouseX, trackLeft, trackRight);
                 }, clipTop, clipBottom);
             }
+            case LIST -> {
+                int buttonWidth = 42;
+                ui.text(graphics, ui.fit(setting.name, Math.max(4, width - buttonWidth - 46)),
+                        labelX, labelY, Theme.TEXT_SOFT);
+                ui.textRight(graphics, setting.getSelection().size() + " SEL",
+                        right - buttonWidth - 6, labelY, Theme.TEXT);
+                smallButton(graphics, right - buttonWidth, y + 4,
+                        right, y + 21, "PICK", false, mouseX, mouseY,
+                        () -> openPicker(setting));
+                addClippedHit(x, y, x + width, y + height - 3, 0,
+                        () -> openPicker(setting), clipTop, clipBottom);
+            }
             case ENUM -> {
                 int arrowWidth = 16;
                 int arrowGap = 4;
@@ -825,6 +936,139 @@ public final class ClickGui {
                 Theme.withAlpha(Theme.ACCENT_LIGHT, 210));
     }
 
+    private void drawPicker(Object graphics, int screenWidth, int screenHeight,
+            int mouseX, int mouseY) {
+        Setting setting = pickerSetting;
+        if (setting == null) {
+            return;
+        }
+        int panelWidth = Math.min(520, Math.max(240, screenWidth - 24));
+        int panelHeight = Math.min(452, Math.max(200, screenHeight - 24));
+        int panelX = (screenWidth - panelWidth) / 2;
+        int panelY = (screenHeight - panelHeight) / 2;
+        int headerHeight = 26;
+        int rowHeight = 22;
+
+        ui.fill(graphics, 0, 0, screenWidth, screenHeight, Theme.MODAL_SCRIM);
+        addHit(0, 0, screenWidth, screenHeight, -1, () -> {
+        });
+        ui.fill(graphics, panelX - 4, panelY + 3, panelX + panelWidth + 4,
+                panelY + panelHeight + 5, Theme.SHADOW);
+        ui.fill(graphics, panelX, panelY, panelX + panelWidth, panelY + panelHeight,
+                Theme.PANEL);
+        ui.gradient(graphics, panelX, panelY, panelX + panelWidth, panelY + headerHeight,
+                Theme.HEADER_TOP, Theme.HEADER_BOTTOM);
+        ui.fill(graphics, panelX, panelY + headerHeight - 1, panelX + panelWidth,
+                panelY + headerHeight, Theme.withAlpha(0xFF000000, 80));
+        String kind = "block".equals(setting.selectionKind()) ? "BLOCKS" : "ENTITIES";
+        ui.text(graphics, ui.fit(setting.name + "  |  " + kind, panelWidth - 50),
+                panelX + 10, panelY + 8, Theme.TEXT);
+        // Register the swallow hit first so the close button and rows added
+        // afterwards take precedence in the reverse hit scan.
+        addHit(panelX, panelY, panelX + panelWidth, panelY + panelHeight, -1, () -> {
+        });
+        int closeX1 = panelX + panelWidth - 22;
+        int closeX2 = panelX + panelWidth - 8;
+        boolean closeHover = inside(mouseX, mouseY, closeX1, panelY + 5, closeX2, panelY + 19);
+        ui.textCentered(graphics, "x", (closeX1 + closeX2) / 2, panelY + 8,
+                closeHover ? Theme.TEXT : Theme.TEXT_SOFT);
+        addHit(closeX1, panelY + 5, closeX2, panelY + 19, 0, this::closePicker);
+
+        int fieldX1 = panelX + 10;
+        int fieldY1 = panelY + headerHeight + 8;
+        int fieldX2 = panelX + panelWidth - 10;
+        int fieldY2 = fieldY1 + 20;
+        boolean fieldHover = inside(mouseX, mouseY, fieldX1, fieldY1, fieldX2, fieldY2);
+        ui.fill(graphics, fieldX1, fieldY1, fieldX2, fieldY2, Theme.withAlpha(0xFF000000, 95));
+        ui.fill(graphics, fieldX1, fieldY2 - 1, fieldX2, fieldY2,
+                pickerSearchFocused ? Theme.ACCENT : fieldHover ? Theme.ACCENT_DARK : Theme.LINE);
+        String placeholder = "Search " + kind.toLowerCase(Locale.ROOT);
+        ui.text(graphics, ui.fit(pickerSearch.isEmpty() ? placeholder : pickerSearch,
+                Math.max(4, fieldX2 - fieldX1 - 8)), fieldX1 + 4, fieldY1 + 6,
+                pickerSearch.isEmpty() ? Theme.TEXT_DIM : Theme.TEXT);
+        if (pickerSearchFocused && (System.currentTimeMillis() / 500L) % 2L == 0L) {
+            int caretX = Math.min(fieldX2 - 4, fieldX1 + 4 + ui.width(pickerSearch));
+            ui.fill(graphics, caretX, fieldY1 + 4, caretX + 1, fieldY2 - 4, Theme.ACCENT_LIGHT);
+        }
+        addHit(fieldX1, fieldY1, fieldX2, fieldY2, 0, () -> pickerSearchFocused = true);
+
+        int listTop = fieldY2 + 8;
+        int listBottom = panelY + panelHeight - 34;
+        int viewHeight = Math.max(1, listBottom - listTop);
+        double maxScroll = Math.max(0.0, pickerResults.size() * (double) rowHeight + 4.0 - viewHeight);
+        pickerScroll = clamp(pickerScroll, 0.0, maxScroll);
+        boolean clipped = ui.canScissor();
+        if (clipped) {
+            ui.scissor(graphics, panelX + 2, listTop, panelX + panelWidth - 2, listBottom);
+        }
+        int rowX = panelX + 7;
+        int rowWidth = panelWidth - 14;
+        int cursor = listTop + 2 - (int) Math.round(pickerScroll);
+        for (IconCatalog.Entry entry : pickerResults) {
+            int rowBottom = cursor + rowHeight;
+            if (rowBottom >= listTop - 2 && cursor <= listBottom + 2) {
+                if (clipped || (cursor >= listTop && rowBottom <= listBottom)) {
+                    drawPickerRow(graphics, setting, entry, rowX, cursor, rowWidth, rowHeight,
+                            mouseX, mouseY, listTop, listBottom);
+                }
+            }
+            cursor += rowHeight;
+        }
+        if (clipped) {
+            ui.unscissor(graphics);
+        }
+        if (pickerResults.isEmpty()) {
+            ui.textCentered(graphics, pickerTotal == 0 ? "Registry unavailable" : "No matches",
+                    panelX + panelWidth / 2, listTop + 10, Theme.TEXT_DIM);
+        }
+        if (maxScroll > 0.5) {
+            scrollAreas.add(new ScrollArea(panelX + 2, listTop, panelX + panelWidth - 2,
+                    listBottom, ScrollTarget.PICKER, -1, maxScroll));
+            drawScrollbar(graphics, panelX + panelWidth - 6, listTop, listBottom,
+                    pickerScroll, maxScroll);
+        }
+
+        int footerY = panelY + panelHeight - 28;
+        ui.fill(graphics, panelX + 8, footerY - 4, panelX + panelWidth - 8, footerY - 3,
+                Theme.LINE_SOFT);
+        ui.text(graphics, setting.getSelection().size() + " / " + pickerTotal + " SELECTED",
+                panelX + 12, footerY + 6, Theme.TEXT_DIM);
+        int doneLeft = panelX + panelWidth - 76;
+        smallButton(graphics, doneLeft, footerY, doneLeft + 64, footerY + 20, "DONE",
+                false, mouseX, mouseY, this::closePicker);
+        int clearLeft = doneLeft - 74;
+        smallButton(graphics, clearLeft, footerY, clearLeft + 64, footerY + 20, "CLEAR",
+                false, mouseX, mouseY, () -> {
+                    setting.clearSelection();
+                    Bl.saveConfiguration();
+                });
+    }
+
+    private void drawPickerRow(Object graphics, Setting setting, IconCatalog.Entry entry,
+            int x, int y, int width, int height, int mouseX, int mouseY,
+            int clipTop, int clipBottom) {
+        boolean selected = setting.selectionContains(entry.id());
+        boolean hover = inside(mouseX, mouseY, x, y, x + width, y + height - 1);
+        ui.fill(graphics, x, y, x + width, y + height - 1,
+                selected ? Theme.ROW_ACTIVE : hover ? Theme.ROW_HOVER : Theme.SETTING_BG);
+        ui.fill(graphics, x, y, x + 2, y + height - 1,
+                selected ? Theme.ACCENT : Theme.LINE_SOFT);
+        ui.icon(graphics, entry.kind(), entry.id(), x + 5, y + 4, 14);
+        int textX = x + 25;
+        ui.text(graphics, ui.fit(entry.name(), Math.max(4, width - 50)), textX, y + 7,
+                selected ? Theme.TEXT : Theme.TEXT_SOFT);
+        int boxX = x + width - 18;
+        ui.fill(graphics, boxX, y + 6, boxX + 12, y + 17,
+                selected ? Theme.ACCENT : Theme.withAlpha(0xFF000000, 95));
+        if (selected) {
+            ui.fill(graphics, boxX + 3, y + 9, boxX + 9, y + 14, Theme.ACCENT_LIGHT);
+        }
+        addClippedHit(x, y, x + width, y + height - 1, 0, () -> {
+            setting.toggleSelection(entry.id());
+            Bl.saveConfiguration();
+        }, clipTop, clipBottom);
+    }
+
     private void drawToast(Object graphics, Layout layout) {
         long remaining = toastUntil - System.currentTimeMillis();
         if (remaining <= 0 || toast.isEmpty()) {
@@ -912,7 +1156,7 @@ public final class ClickGui {
         return switch (setting.type) {
             case BOOL -> 25;
             case INT, DOUBLE -> 35;
-            case ENUM, KEY -> 27;
+            case ENUM, KEY, LIST -> 27;
             case COLOR -> 42;
         };
     }
@@ -937,6 +1181,77 @@ public final class ClickGui {
         draggingSetting = null;
         bindingModule = null;
         bindingSetting = null;
+        closePicker();
+    }
+
+    private void openPicker(Setting setting) {
+        if (setting == null || setting.type != Setting.Type.LIST) {
+            return;
+        }
+        pickerSetting = setting;
+        pickerSearch = "";
+        pickerSearchFocused = true;
+        pickerScroll = 0.0;
+        pickerTotal = IconCatalog.entries(setting.selectionKind()).size();
+        rebuildPickerResults();
+    }
+
+    private void closePicker() {
+        pickerSetting = null;
+        pickerSearch = "";
+        pickerSearchFocused = false;
+        pickerScroll = 0.0;
+        pickerResults = List.of();
+    }
+
+    private void rebuildPickerResults() {
+        if (pickerSetting == null) {
+            pickerResults = List.of();
+            return;
+        }
+        List<IconCatalog.Entry> all = IconCatalog.entries(pickerSetting.selectionKind());
+        String query = pickerSearch.trim().toLowerCase(Locale.ROOT);
+        if (query.isEmpty()) {
+            pickerResults = all;
+            return;
+        }
+        List<IconCatalog.Entry> filtered = new ArrayList<>();
+        for (IconCatalog.Entry entry : all) {
+            if (entry.name().toLowerCase(Locale.ROOT).contains(query)
+                    || entry.id().contains(query)) {
+                filtered.add(entry);
+            }
+        }
+        pickerResults = filtered;
+    }
+
+    private boolean handlePickerKey(int key) {
+        if (key == 256) {
+            closePicker();
+            return true;
+        }
+        if (key == 257 || key == 335) {
+            pickerSearchFocused = !pickerSearchFocused;
+            return true;
+        }
+        if (!pickerSearchFocused) {
+            return true;
+        }
+        if (key == 259) {
+            if (!pickerSearch.isEmpty()) {
+                pickerSearch = pickerSearch.substring(0, pickerSearch.length() - 1);
+                rebuildPickerResults();
+                pickerScroll = 0.0;
+            }
+            return true;
+        }
+        char character = typeCharacter(key);
+        if (character != 0 && pickerSearch.length() < 32) {
+            pickerSearch += Character.toLowerCase(character);
+            rebuildPickerResults();
+            pickerScroll = 0.0;
+        }
+        return true;
     }
 
     private void resetState() {
@@ -949,6 +1264,11 @@ public final class ClickGui {
         bindingSetting = null;
         toast = "";
         toastUntil = 0L;
+        pickerSetting = null;
+        pickerSearch = "";
+        pickerSearchFocused = false;
+        pickerScroll = 0.0;
+        pickerResults = List.of();
         uiFailureReported = false;
         for (int index = 0; index < columnScroll.length; index++) {
             columnScroll[index] = 0.0;
@@ -1148,8 +1468,9 @@ public final class ClickGui {
     private void reportFailure(String action, Throwable error) {
         if (!uiFailureReported) {
             uiFailureReported = true;
-            System.err.println("[Bald Agent] Could not " + action + ": " + error);
-            error.printStackTrace(System.err);
+            recoverRequested = true;
+            AgentLog.error("[Bald Agent] Could not " + action + ": " + error);
+            AgentLog.printStackTrace(error);
         }
     }
 
@@ -1186,6 +1507,9 @@ public final class ClickGui {
     }
 
     private void clearMenu() {
+        // Drop the overlay window's copy at the same time, or it keeps painting
+        // the last dashboard frame after the screen is gone.
+        EspOverlay.get().submitGui(null);
         menu = null;
         parent = null;
         hits.clear();
@@ -1207,6 +1531,17 @@ public final class ClickGui {
                         && method.getParameterTypes()[2] == int.class
                         && method.getParameterTypes()[3] == float.class);
         Class<?> graphicsType = renderMethod.getParameterTypes()[0];
+        // The vanilla background pass blurs the whole screen before a screen's
+        // own render, and the dashboard is hosted by the overlay. That blur is
+        // never wanted here, so the blur step is overridden below.
+        Method blurMethod = findOptionalScreenMethod(screenType, "applyBlur",
+                method -> method.getReturnType() == void.class && method.getParameterCount() == 1
+                        && method.getParameterTypes()[0] == graphicsType
+                        && !Modifier.isStatic(method.getModifiers())
+                        && !Modifier.isPrivate(method.getModifiers())
+                        && !Modifier.isFinal(method.getModifiers()));
+        AgentLog.info("[Bald Agent] Dashboard blur suppression: "
+                + (blurMethod != null ? "applied" : "not available in this runtime"));
         fontField = findFontField(screenType, graphicsType);
         Method mouseClicked = findScreenMethod(screenType, "mouseClicked",
                 method -> method.getReturnType() == boolean.class && method.getParameterCount() == 2
@@ -1262,6 +1597,7 @@ public final class ClickGui {
                 menuInternal, null, screenInternal, null);
         addConstructor(writer, menuInternal, screenInternal, componentDescriptor, literal);
         addRender(writer, screenInternal, renderMethod);
+        addBlurOverride(writer, blurMethod);
         addMouseClicked(writer, mouseClicked);
         addMouseDragged(writer, mouseDragged);
         addMouseReleased(writer, mouseReleased);
@@ -1320,6 +1656,23 @@ public final class ClickGui {
         method.visitVarInsn(Opcodes.FLOAD, 4);
         method.visitMethodInsn(Opcodes.INVOKESTATIC, "bl/Bl", "renderMenu",
                 "(Ljava/lang/Object;Ljava/lang/Object;IIF)V", false);
+        method.visitInsn(Opcodes.RETURN);
+        method.visitMaxs(0, 0);
+        method.visitEnd();
+    }
+
+    /**
+     * Drops the vanilla menu blur while the dashboard is open. Only the blur
+     * step is replaced, so the darkening and the rest of the background pass
+     * keep running exactly as vanilla does them.
+     */
+    private static void addBlurOverride(ClassWriter writer, Method blur) {
+        if (blur == null) {
+            return;
+        }
+        var method = writer.visitMethod(Opcodes.ACC_PUBLIC, blur.getName(),
+                Type.getMethodDescriptor(blur), null, null);
+        method.visitCode();
         method.visitInsn(Opcodes.RETURN);
         method.visitMaxs(0, 0);
         method.visitEnd();
@@ -1402,6 +1755,15 @@ public final class ClickGui {
         method.visitInsn(Opcodes.RETURN);
         method.visitMaxs(0, 0);
         method.visitEnd();
+    }
+
+    /** Same lookup as {@link #findScreenMethod}, but a missing method is not fatal. */
+    private static Method findOptionalScreenMethod(Class<?> type, String named, Predicate<Method> filter) {
+        try {
+            return findScreenMethod(type, named, filter);
+        } catch (NoSuchMethodException missing) {
+            return null;
+        }
     }
 
     private static Method findScreenMethod(Class<?> type, String named, Predicate<Method> filter)

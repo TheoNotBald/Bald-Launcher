@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const {
   createOneClientProfileMetadata,
+  selectModrinthModpackVersion,
   sortCompatibleModrinthModpackVersions,
   validateModrinthPackDependencies,
 } = require('../src/shared/modpack-runtime');
@@ -71,6 +72,32 @@ test('ignores compatible releases that do not contain a Modrinth archive', () =>
     loaders: ['fabric'],
     files: [{ filename: 'readme.txt' }],
   }], '1.21.11', 'fabric'), []);
+});
+
+test('accepts a downloadable archive even when Modrinth marks it as non-primary', () => {
+  const version = {
+    id: 'alternate-archive',
+    version_type: 'release',
+    game_versions: ['1.21.11'],
+    loaders: ['fabric'],
+    files: [{ filename: 'pack.mrpack', primary: false }],
+  };
+
+  assert.equal(sortCompatibleModrinthModpackVersions([version], '1.21.11', 'fabric')[0].id, 'alternate-archive');
+});
+
+test('selects the requested compatible release instead of silently choosing the newest', () => {
+  const versions = [
+    { id: 'newest', version_number: '2.0.2', version_type: 'release', date_published: '2026-11-25T00:00:00Z', game_versions: ['1.21.11'], loaders: ['fabric'], files: [{ filename: 'pack.mrpack' }] },
+    { id: 'selected', version_number: '2.0.1', version_type: 'release', date_published: '2026-11-24T00:00:00Z', game_versions: ['1.21.11'], loaders: ['fabric'], files: [{ filename: 'pack.mrpack' }] },
+  ];
+
+  assert.equal(selectModrinthModpackVersion(versions, '1.21.11', 'fabric', 'selected').id, 'selected');
+  assert.equal(selectModrinthModpackVersion(versions, '1.21.11', 'fabric').id, 'newest');
+  assert.throws(
+    () => selectModrinthModpackVersion(versions, '1.21.11', 'forge', 'selected'),
+    /unavailable or does not support/,
+  );
 });
 
 test('validates the pack manifest Minecraft and loader dependencies before install', () => {

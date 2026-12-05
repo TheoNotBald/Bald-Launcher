@@ -91,6 +91,7 @@ const { runProfileImportDownloads } = require('./src/shared/profile-import');
 const {
   ONECLIENT_MODPACK_PROJECT_ID,
   createOneClientProfileMetadata,
+  selectModrinthModpackVersion,
   sortCompatibleModrinthModpackVersions,
   validateModrinthPackDependencies,
 } = require('./src/shared/modpack-runtime');
@@ -2777,6 +2778,7 @@ function normalizeProfile(profile) {
   const profileSettingOverrides = Object.fromEntries(profileSettingKeys
     .filter(key => typeof profile?.[key] === 'boolean')
     .map(key => [key, profile[key]]));
+  const mods = Array.isArray(profile?.mods) ? profile.mods.map(normalizeInstalledContent) : [];
   return {
     id: profile?.id || `profile-${Date.now()}`,
     name,
@@ -2818,7 +2820,8 @@ function normalizeProfile(profile) {
     // Each entry is the installed content's own record, not just an id, so the
     // Content tab can render a real installed-library list (name/type/enabled)
     // without needing a live Modrinth lookup every time the profile opens.
-    mods: Array.isArray(profile?.mods) ? profile.mods.map(normalizeInstalledContent) : [],
+    mods,
+    modpacks: normalizeProfileModpacks(profile?.modpacks, mods),
     optimizationManaged: profile?.optimizationManaged === true,
     optimizationKind: ['sodium', 'vanilla-fallback', 'oneclient'].includes(profile?.optimizationKind) ? profile.optimizationKind : null,
     optimizationSourceProfileId: String(profile?.optimizationSourceProfileId || '').slice(0, 120) || null,
@@ -2844,8 +2847,168 @@ function normalizeProfile(profile) {
   };
 }
 
+function normalizeModpackRelativePath(value) {
+  const raw = String(value || '').replace(/\\/g, '/');
+  const parts = raw.split('/').filter(Boolean);
+  if (raw.startsWith('/') || /^[a-z]:/i.test(raw)
+    || parts.some(part => part === '..' || part === '.')
+    || raw.length > 500) return '';
+  return parts.join('/');
+}
+
+function normalizeModpackFileManifest(value) {
+  return (Array.isArray(value) ? value : []).slice(0, 20000).map(item => {
+    const filePath = normalizeModpackRelativePath(item?.path);
+    if (!filePath) return null;
+    const size = item?.size === null || item?.size === undefined || item?.size === '' ? NaN : Number(item.size);
+    return {
+      path: filePath,
+      sha1: /^[a-f0-9]{40}$/i.test(String(item?.sha1 || '')) ? String(item.sha1).toLowerCase() : '',
+      crc32: /^[a-f0-9]{1,8}$/i.test(String(item?.crc32 || '')) ? String(item.crc32).toLowerCase().padStart(8, '0') : '',
+      size: Number.isSafeInteger(size) && size >= 0 ? size : null,
+    };
+  }).filter(Boolean);
+}
+
+function classifyModpackFileChanges(currentFiles, nextFiles, detachedPaths = []) {
+  const detached = new Set((Array.isArray(detachedPaths) ? detachedPaths : [])
+    .map(normalizeModpackRelativePath).filter(Boolean).map(filePath => filePath.toLowerCase()));
+  const current = new Map(normalizeModpackFileManifest(currentFiles)
+    .filter(item => !detached.has(item.path.toLowerCase()))
+    .map(item => [item.path.toLowerCase(), item]));
+  const next = new Map(normalizeModpackFileManifest(nextFiles)
+    .filter(item => !detached.has(item.path.toLowerCase()))
+    .map(item => [item.path.toLowerCase(), item]));
+  const added = [];
+  const changed = [];
+  const removed = [];
+  for (const [key, file] of next) {
+    const previous = current.get(key);
+    if (!previous) {
+      added.push(file);
+      continue;
+    }
+    const hasHashPair = previous.sha1 && file.sha1;
+    const hasCrcPair = previous.crc32 && file.crc32;
+    if ((hasHashPair && previous.sha1 !== file.sha1)
+      || (hasCrcPair && (previous.crc32 !== file.crc32 || previous.size !== file.size))
+      || (!hasHashPair && !hasCrcPair && previous.size !== file.size)) {
+      changed.push(file);
+    }
+  }
+  for (const [key, file] of current) {
+    if (!next.has(key)) removed.push(file);
+  }
+  return { added, changed, removed };
+}
+
+const pendingModpackUpdatePreviews = new Map();
+
+function getModpackContentRelativePath(entry) {
+  const recordedPath = normalizeModpackRelativePath(entry?.modpackPath);
+  if (recordedPath) return recordedPath;
+  const folder = entry?.type === 'resourcepack' ? 'resourcepacks'
+    : entry?.type === 'shader' ? 'shaderpacks'
+      : entry?.type === 'datapack' ? 'datapacks' : 'mods';
+  const fileName = String(entry?.fileName || '').replace(/[\\/]/g, '');
+  return fileName ? `${folder}/${fileName}` : '';
+}
+
+function removeModpackOwnedFiles(profileRoot, filePaths, protectedPaths = []) {
+  const root = path.resolve(profileRoot);
+  if (!fs.existsSync(root)) return 0;
+  const rootStats = fs.lstatSync(root);
+  if (!rootStats.isDirectory() || rootStats.isSymbolicLink()) {
+    throw new Error('The profile folder is not a regular directory; pack files were not removed.');
+  }
+  const protectedSet = new Set(protectedPaths.map(normalizeModpackRelativePath).filter(Boolean).map(item => item.toLowerCase()));
+  const operations = [];
+  for (const rawPath of filePaths) {
+    const relativePath = normalizeModpackRelativePath(rawPath);
+    if (!relativePath || protectedSet.has(relativePath.toLowerCase())) continue;
+    const parts = relativePath.split('/');
+    let parent = root;
+    let parentMissing = false;
+    for (const part of parts.slice(0, -1)) {
+      parent = path.join(parent, part);
+      try {
+        const stats = fs.lstatSync(parent);
+        if (!stats.isDirectory() || stats.isSymbolicLink()) {
+          throw new Error(`The pack path is not a safe profile file: ${relativePath}`);
+        }
+      } catch (error) {
+        if (error.code === 'ENOENT') {
+          parentMissing = true;
+          break;
+        }
+        throw error;
+      }
+    }
+    if (parentMissing) continue;
+    const absolutePath = path.join(parent, parts[parts.length - 1]);
+    if (!absolutePath.startsWith(`${root}${path.sep}`)) throw new Error(`The pack path is outside the profile: ${relativePath}`);
+    for (const target of [absolutePath, `${absolutePath}.disabled`]) {
+      try {
+        const stats = fs.lstatSync(target);
+        if (!stats.isFile() || stats.isSymbolicLink()) {
+          throw new Error(`The pack path is not a regular file: ${relativePath}`);
+        }
+        operations.push(target);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+    }
+  }
+  for (const target of operations) fs.rmSync(target);
+  return operations.length;
+}
+
+function removeDetachedModpackStagedFiles(stagingRoot, detachedPaths) {
+  const root = path.resolve(stagingRoot);
+  const rootStats = fs.lstatSync(root);
+  if (!rootStats.isDirectory() || rootStats.isSymbolicLink()) {
+    throw new Error('The modpack staging folder is not a regular directory.');
+  }
+  let removed = 0;
+  for (const rawPath of detachedPaths) {
+    const relativePath = normalizeModpackRelativePath(rawPath);
+    if (!relativePath) continue;
+    const parts = relativePath.split('/');
+    let parent = root;
+    let missingParent = false;
+    for (const part of parts.slice(0, -1)) {
+      parent = path.join(parent, part);
+      try {
+        const stats = fs.lstatSync(parent);
+        if (!stats.isDirectory() || stats.isSymbolicLink()) {
+          throw new Error(`The detached pack path is not a safe staging file: ${relativePath}`);
+        }
+      } catch (error) {
+        if (error.code === 'ENOENT') {
+          missingParent = true;
+          break;
+        }
+        throw error;
+      }
+    }
+    if (missingParent) continue;
+    const stagedPath = path.join(parent, parts[parts.length - 1]);
+    if (!stagedPath.startsWith(`${root}${path.sep}`)) continue;
+    try {
+      const stats = fs.lstatSync(stagedPath);
+      if (!stats.isFile() && !stats.isSymbolicLink()) continue;
+      fs.rmSync(stagedPath);
+      removed += 1;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+  return removed;
+}
+
 function normalizeInstalledContent(entry) {
   const type = ['plugin', 'resourcepack', 'shader', 'datapack'].includes(entry?.type) ? entry.type : 'mod';
+  const modpackPath = normalizeModpackRelativePath(entry?.modpackPath);
   return {
     id: String(entry?.id || `content-${Date.now()}`),
     name: String(entry?.name || 'Unknown content').slice(0, 80),
@@ -2879,9 +3042,193 @@ function normalizeInstalledContent(entry) {
     // Manually-added content (via Add content) leaves this null.
     bundleFor: entry?.bundleFor || null,
     modpack: entry?.modpack === true,
+    modpackBundleId: String(entry?.modpackBundleId || '').slice(0, 240),
     modpackName: String(entry?.modpackName || '').slice(0, 160),
     modpackProjectId: String(entry?.modpackProjectId || '').slice(0, 100),
+    modpackVersionId: String(entry?.modpackVersionId || '').slice(0, 120),
+    modpackVersion: String(entry?.modpackVersion || '').slice(0, 120),
+    modpackPath,
+    modpackSha1: /^[a-f0-9]{40}$/i.test(String(entry?.modpackSha1 || '')) ? String(entry.modpackSha1).toLowerCase() : '',
+    modpackCrc32: /^[a-f0-9]{1,8}$/i.test(String(entry?.modpackCrc32 || '')) ? String(entry.modpackCrc32).toLowerCase().padStart(8, '0') : '',
+    capsuleId: String(entry?.capsuleId || '').slice(0, 240),
+    capsuleName: String(entry?.capsuleName || '').slice(0, 160),
   };
+}
+
+function normalizeProfileModpacks(value, mods) {
+  const packs = new Map();
+  for (const candidate of Array.isArray(value) ? value : []) {
+    const source = candidate?.source === 'local' ? 'local' : candidate?.source === 'curseforge' ? 'curseforge' : 'modrinth';
+    const projectId = String(candidate?.projectId || '').trim().slice(0, 100);
+    if (source !== 'local' && !projectId) continue;
+    const id = String(candidate?.id || (source === 'local' ? '' : `modpack:${source}:${projectId}`)).slice(0, 240);
+    if (!id) continue;
+    packs.set(id, {
+      id,
+      source,
+      projectId,
+      name: String(candidate?.name || (source === 'local' ? 'Local capsule' : projectId)).slice(0, 160),
+      iconUrl: String(candidate?.iconUrl || '').slice(0, 1000) || null,
+      versionId: String(candidate?.versionId || '').slice(0, 120),
+      version: String(candidate?.version || '').slice(0, 120),
+      minecraftVersion: String(candidate?.minecraftVersion || '').slice(0, 32),
+      loader: String(candidate?.loader || '').slice(0, 32),
+      installedAt: Math.max(0, Number(candidate?.installedAt) || 0),
+      files: [...new Set((Array.isArray(candidate?.files) ? candidate.files : [])
+        .slice(0, 10000).map(normalizeModpackRelativePath).filter(Boolean))],
+      fileManifest: normalizeModpackFileManifest(candidate?.fileManifest),
+      detachedPaths: [...new Set((Array.isArray(candidate?.detachedPaths) ? candidate.detachedPaths : [])
+        .slice(0, 10000).map(normalizeModpackRelativePath).filter(Boolean))],
+    });
+  }
+  for (const entry of Array.isArray(mods) ? mods : []) {
+    if (entry.capsuleId && !packs.has(entry.capsuleId)) {
+      packs.set(entry.capsuleId, {
+        id: entry.capsuleId,
+        source: 'local',
+        projectId: '',
+        name: String(entry.capsuleName || 'Local capsule').slice(0, 160),
+        iconUrl: null,
+        versionId: '',
+        version: 'Local collection',
+        minecraftVersion: entry.minecraftVersion || '',
+        loader: entry.loader || '',
+        installedAt: 0,
+        files: [],
+        fileManifest: [],
+        detachedPaths: [],
+      });
+    }
+    if (!entry.modpack || !entry.modpackProjectId) continue;
+    const source = entry.source === 'curseforge' ? 'curseforge' : 'modrinth';
+    const id = entry.modpackBundleId || `modpack:${source}:${entry.modpackProjectId}`;
+    if (packs.has(id)) continue;
+    packs.set(id, {
+      id,
+      source,
+      projectId: entry.modpackProjectId,
+      name: entry.modpackName || entry.modpackProjectId,
+      iconUrl: entry.iconUrl || null,
+      versionId: entry.modpackVersionId || '',
+      version: entry.modpackVersion || '',
+      minecraftVersion: entry.minecraftVersion || '',
+      loader: entry.loader || '',
+      installedAt: 0,
+      files: [],
+      fileManifest: [],
+      detachedPaths: [],
+    });
+  }
+  return [...packs.values()];
+}
+
+function detachModpackItem(profile, modpackId, itemId) {
+  const pack = (profile?.modpacks || []).find(item => item.id === String(modpackId || ''));
+  if (!pack || pack.source === 'local') throw new Error('The linked modpack was not found in this profile.');
+  const entry = (profile.mods || []).find(item => item.id === String(itemId || '')
+    && item.modpack && (item.modpackBundleId === pack.id
+      || (item.source === pack.source && item.modpackProjectId === pack.projectId)));
+  if (!entry) throw new Error('The selected mod is not linked to this modpack.');
+  const relativePath = getModpackContentRelativePath(entry);
+  const detachedPaths = new Set((pack.detachedPaths || []).map(item => item.toLowerCase()));
+  if (relativePath) detachedPaths.add(relativePath.toLowerCase());
+  pack.detachedPaths = [...detachedPaths];
+  pack.files = (pack.files || []).filter(file => String(file).toLowerCase() !== relativePath.toLowerCase());
+  pack.fileManifest = (pack.fileManifest || []).filter(file => String(file.path || '').toLowerCase() !== relativePath.toLowerCase());
+  profile.mods = profile.mods.map(item => item === entry
+    ? normalizeInstalledContent({
+      ...item,
+      modpack: false,
+      modpackBundleId: '',
+      modpackName: '',
+      modpackProjectId: '',
+      modpackVersionId: '',
+      modpackVersion: '',
+    })
+    : item);
+  return { mods: profile.mods, modpacks: profile.modpacks };
+}
+
+function createLocalModpackCapsule(profile, itemIds, name) {
+  const selectedIds = [...new Set((Array.isArray(itemIds) ? itemIds : []).map(String).filter(Boolean))];
+  if (!selectedIds.length) throw new Error('Select at least one installed mod.');
+  const selected = (profile?.mods || []).filter(item => selectedIds.includes(String(item.id))
+    && item.type === 'mod' && !item.modpack && !item.capsuleId);
+  if (selected.length !== selectedIds.length) throw new Error('Some selected items are no longer available as standalone mods.');
+  const capsuleName = String(name || '').trim().slice(0, 80);
+  if (!capsuleName) throw new Error('Enter a name for this capsule.');
+  const id = `capsule:${crypto.randomUUID()}`;
+  profile.mods = profile.mods.map(item => selected.includes(item)
+    ? normalizeInstalledContent({ ...item, capsuleId: id, capsuleName })
+    : item);
+  profile.modpacks = [...(profile.modpacks || []), {
+    id,
+    source: 'local',
+    projectId: '',
+    name: capsuleName,
+    iconUrl: null,
+    versionId: '',
+    version: 'Local collection',
+    minecraftVersion: String(profile.mcVersion || ''),
+    loader: String(profile.loader || ''),
+    installedAt: Date.now(),
+    files: [],
+    fileManifest: [],
+    detachedPaths: [],
+  }];
+  return { mods: profile.mods, modpacks: profile.modpacks };
+}
+
+function unlinkModpackFromProfile(profile, modpackId) {
+  const pack = (profile?.modpacks || []).find(item => item.id === String(modpackId || ''));
+  if (!pack) throw new Error('The linked modpack was not found in this profile.');
+  if (pack.source === 'local') {
+    profile.mods = (profile.mods || []).map(entry => entry.capsuleId === pack.id
+      ? normalizeInstalledContent({ ...entry, capsuleId: '', capsuleName: '' })
+      : entry);
+    profile.modpacks = (profile.modpacks || []).filter(item => item.id !== pack.id);
+    return { mods: profile.mods, modpacks: profile.modpacks };
+  }
+  profile.mods = (profile.mods || []).map(entry => entry.modpackBundleId === pack.id
+    || (entry.modpack && entry.source === pack.source && entry.modpackProjectId === pack.projectId)
+    ? normalizeInstalledContent({
+      ...entry,
+      modpack: false,
+      modpackBundleId: '',
+      modpackName: '',
+      modpackProjectId: '',
+      modpackVersionId: '',
+      modpackVersion: '',
+    })
+    : entry);
+  profile.modpacks = (profile.modpacks || []).filter(item => item.id !== pack.id);
+  return { mods: profile.mods, modpacks: profile.modpacks };
+}
+
+function deleteModpackFromProfile(profile, profileRoot, modpackId) {
+  const pack = (profile?.modpacks || []).find(item => item.id === String(modpackId || ''));
+  if (!pack) throw new Error('The linked modpack was not found in this profile.');
+  if (pack.source === 'local') throw new Error('Local capsules only group installed files and cannot delete them.');
+  const packEntries = (profile.mods || []).filter(entry => entry.modpackBundleId === pack.id
+    || (entry.modpack && entry.source === pack.source && entry.modpackProjectId === pack.projectId));
+  const retainedEntries = (profile.mods || []).filter(entry => !packEntries.includes(entry));
+  const otherPackPaths = (profile.modpacks || []).filter(item => item.id !== pack.id)
+    .flatMap(item => [
+      ...(Array.isArray(item.files) ? item.files : []),
+      ...(Array.isArray(item.fileManifest) ? item.fileManifest.map(file => file.path) : []),
+    ]);
+  const protectedPaths = [
+    ...retainedEntries.map(getModpackContentRelativePath),
+    ...otherPackPaths,
+  ];
+  const ownedPaths = [
+    ...(Array.isArray(pack.files) ? pack.files : []),
+    ...packEntries.map(getModpackContentRelativePath),
+  ];
+  const removedFiles = removeModpackOwnedFiles(profileRoot, ownedPaths, protectedPaths);
+  profile.mods = retainedEntries;
+  profile.modpacks = (profile.modpacks || []).filter(item => item.id !== pack.id);
+  return { mods: profile.mods, modpacks: profile.modpacks, removedFiles };
 }
 
 function readResourcePackIcon(filePath) {
@@ -4592,6 +4939,7 @@ ipcMain.handle('launcher:window-control', async (_event, action) => {
     return { ok: true, maximized: mainWindow.isMaximized() };
   }
   if (action === 'close') {
+    mainWindow.hide();
     app.quit();
     return { ok: true };
   }
@@ -4855,6 +5203,12 @@ function acquireHorizonPrewarmCover() {
   if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible() || mainWindow.isMinimized()) {
     return () => {};
   }
+  // Never float the launcher over a game that is already running: an
+  // always-on-top launcher pops into view every time Minecraft leaves
+  // exclusive fullscreen, which is exactly what happens when the ClickGui opens.
+  if (horizonProcesses.size > 0) {
+    return () => {};
+  }
   if (horizonPrewarmCoverCount === 0) {
     mainWindow.setAlwaysOnTop(true);
   }
@@ -4872,6 +5226,8 @@ function acquireHorizonPrewarmCover() {
 
 function blurLauncherWindowForGame() {
   if (mainWindow && !mainWindow.isDestroyed()) {
+    // Drop any stale prewarm cover as well: the game owns the screen now.
+    horizonPrewarmCoverCount = 0;
     mainWindow.setAlwaysOnTop(false);
     mainWindow.blur();
   }
@@ -9947,24 +10303,339 @@ function getModpackLoaderKey(loader) {
   return loader === 'neoforge' ? 'neoforge' : loader === 'forge' ? 'forge' : loader === 'quilt' ? 'quilt' : 'fabric';
 }
 
-async function getModrinthModpackVersions(projectId, mcVersion, loader) {
-  const response = await axios.get(`${MODRINTH_API}/project/${encodeURIComponent(projectId)}/version`, {
-    params: { game_versions: JSON.stringify([mcVersion]), loaders: JSON.stringify([getModpackLoaderKey(loader)]), limit: 100 },
-    timeout: 15000,
-    headers: { 'User-Agent': 'BaldLauncher/0.1.0 (contact: none)' },
-  });
-  return sortCompatibleModrinthModpackVersions(response.data, mcVersion, getModpackLoaderKey(loader));
+async function getModrinthModpackVersions(projectId, mcVersion, loader, requestedVersionId = '') {
+  const headers = { 'User-Agent': 'BaldLauncher/0.1.0 (contact: none)' };
+  const versions = [];
+  for (let offset = 0; ; offset += 100) {
+    const response = await axios.get(`${MODRINTH_API}/project/${encodeURIComponent(projectId)}/version`, {
+      params: {
+        game_versions: JSON.stringify([mcVersion]),
+        loaders: JSON.stringify([getModpackLoaderKey(loader)]),
+        limit: 100,
+        offset,
+      },
+      timeout: 15000,
+      headers,
+    });
+    const page = Array.isArray(response.data) ? response.data : [];
+    versions.push(...page);
+    if (!requestedVersionId || page.some(version => String(version.id) === String(requestedVersionId)) || page.length < 100) break;
+  }
+  return sortCompatibleModrinthModpackVersions(versions, mcVersion, getModpackLoaderKey(loader));
 }
 
-async function getCurseForgeModpackFile(projectId, mcVersion, loader) {
+async function getCurseForgeModpackFile(projectId, mcVersion, loader, fileId = '') {
   const apiKey = getCurseForgeApiKey();
   if (!apiKey) throw new Error('Set CURSEFORGE_API_KEY in your user environment and restart Bald Launcher.');
+  const headers = { 'x-api-key': apiKey, Accept: 'application/json', 'User-Agent': 'BaldLauncher/0.1.0' };
+  if (fileId) {
+    const response = await axios.get(`${CURSEFORGE_API}/mods/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}`, {
+      timeout: 15000,
+      headers,
+    });
+    const file = response.data?.data;
+    const rawGameVersions = Array.isArray(file?.gameVersions) ? file.gameVersions.map(String) : [];
+    const loaderIds = new Set((Array.isArray(file?.sortableGameVersions) ? file.sortableGameVersions : [])
+      .map(value => Number(value.gameVersionTypeID))
+      .filter(Number.isFinite));
+    const loaderNames = [
+      rawGameVersions.some(value => value.toLowerCase().includes('fabric')) || loaderIds.has(4) ? 'fabric' : '',
+      rawGameVersions.some(value => value.toLowerCase().includes('forge') && !value.toLowerCase().includes('neoforge')) || loaderIds.has(1) ? 'forge' : '',
+      rawGameVersions.some(value => value.toLowerCase().includes('neoforge')) || loaderIds.has(6) ? 'neoforge' : '',
+      rawGameVersions.some(value => value.toLowerCase().includes('quilt')) || loaderIds.has(5) ? 'quilt' : '',
+    ];
+    if (!rawGameVersions.includes(String(mcVersion)) || !loaderNames.includes(getModpackLoaderKey(loader))) {
+      throw new Error(`The selected CurseForge release does not support Minecraft ${mcVersion} with ${loader}.`);
+    }
+    return file?.downloadUrl && file.isAvailable !== false && /\.zip$/i.test(file.fileName || '') ? file : null;
+  }
   const response = await axios.get(`${CURSEFORGE_API}/mods/${encodeURIComponent(projectId)}/files`, {
     params: { gameVersion: mcVersion, modLoaderType: getCurseForgeLoaderType(loader), pageSize: 50, sortField: 3, sortOrder: 'desc' },
     timeout: 15000,
-    headers: { 'x-api-key': apiKey, Accept: 'application/json', 'User-Agent': 'BaldLauncher/0.1.0' },
+    headers,
   });
-  return (response.data?.data || []).find(file => file.downloadUrl && file.isAvailable !== false && /\.zip$/i.test(file.fileName || ''));
+  const files = response.data?.data || [];
+  return files.find(file => file.downloadUrl && file.isAvailable !== false && /\.zip$/i.test(file.fileName || '')) || null;
+}
+
+async function getModrinthModpackDetails(projectId) {
+  const headers = { 'User-Agent': 'BaldLauncher/0.1.0 (contact: none)' };
+  const encodedId = encodeURIComponent(projectId);
+  const [projectResponse, versions] = await Promise.all([
+    axios.get(`${MODRINTH_API}/project/${encodedId}`, { timeout: 15000, headers }),
+    (async () => {
+      const allVersions = [];
+      for (let offset = 0; ; offset += 100) {
+        const response = await axios.get(`${MODRINTH_API}/project/${encodedId}/version`, {
+          params: { limit: 100, offset },
+          timeout: 15000,
+          headers,
+        });
+        const page = Array.isArray(response.data) ? response.data : [];
+        allVersions.push(...page);
+        if (page.length < 100) break;
+      }
+      return allVersions;
+    })(),
+  ]);
+  const project = projectResponse.data || {};
+  const links = [
+    ['Website', project.issues_url],
+    ['Source', project.source_url],
+    ['Wiki', project.wiki_url],
+    ['Discord', project.discord_url],
+  ].filter(([, url]) => /^https:\/\//i.test(String(url || '')))
+    .map(([label, url]) => ({ label, url }));
+  return {
+    project: {
+      name: project.title || project.name || String(projectId),
+      slug: project.slug || '',
+      description: project.description || '',
+      body: project.body || '',
+      downloads: Number(project.downloads) || 0,
+      followers: Number(project.followers) || 0,
+      iconUrl: project.icon_url || null,
+      projectUrl: project.slug ? `https://modrinth.com/modpack/${encodeURIComponent(project.slug)}` : '',
+      categories: Array.isArray(project.categories) ? project.categories : [],
+      loaders: Array.isArray(project.loaders) ? project.loaders : [],
+      gameVersions: Array.isArray(project.game_versions) ? project.game_versions : [],
+      clientSide: project.client_side || 'unknown',
+      serverSide: project.server_side || 'unknown',
+      links,
+    },
+    gallery: (Array.isArray(project.gallery) ? project.gallery : []).map(image => ({
+      url: image?.url || '',
+      title: image?.title || '',
+      description: image?.description || '',
+    })),
+    versions: versions.map(version => ({
+      id: String(version.id || ''),
+      name: version.name || '',
+      versionNumber: version.version_number || '',
+      channel: ['release', 'beta', 'alpha'].includes(version.version_type) ? version.version_type : 'release',
+      gameVersions: Array.isArray(version.game_versions) ? version.game_versions : [],
+      loaders: Array.isArray(version.loaders) ? version.loaders : [],
+      published: version.date_published || '',
+      downloads: Number(version.downloads) || 0,
+      installable: Array.isArray(version.files) && version.files.some(file => /\.mrpack$/i.test(String(file?.filename || ''))),
+    })),
+  };
+}
+
+async function getCurseForgeModpackDetails(projectId) {
+  const apiKey = getCurseForgeApiKey();
+  if (!apiKey) throw new Error('Set CURSEFORGE_API_KEY in your user environment and restart Bald Launcher.');
+  const headers = { 'x-api-key': apiKey, Accept: 'application/json', 'User-Agent': 'BaldLauncher/0.1.0' };
+  const encodedId = encodeURIComponent(projectId);
+  const [projectResponse, descriptionResponse, files] = await Promise.all([
+    axios.get(`${CURSEFORGE_API}/mods/${encodedId}`, { timeout: 15000, headers }),
+    axios.get(`${CURSEFORGE_API}/mods/${encodedId}/description`, { timeout: 15000, headers }),
+    (async () => {
+      const allFiles = [];
+      for (let index = 0; ; index += 50) {
+        const response = await axios.get(`${CURSEFORGE_API}/mods/${encodedId}/files`, {
+          params: { gameId: 432, pageSize: 50, index },
+          timeout: 15000,
+          headers,
+        });
+        const page = Array.isArray(response.data?.data) ? response.data.data : [];
+        allFiles.push(...page);
+        if (page.length < 50 || allFiles.length >= Number(response.data?.pagination?.totalCount || Infinity)) break;
+      }
+      return allFiles;
+    })(),
+  ]);
+  const project = projectResponse.data?.data || {};
+  const body = String(descriptionResponse.data?.data || '')
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<br\s*\/?>|<\/(?:p|div|li|h[1-6])\s*>/gi, '\n\n')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  const categories = (Array.isArray(project.categories) ? project.categories : []).map(category => category.name).filter(Boolean);
+  const loadersForFile = file => {
+    const values = (Array.isArray(file.gameVersions) ? file.gameVersions : []).map(value => String(value).toLowerCase());
+    const loaderIds = new Set((Array.isArray(file.sortableGameVersions) ? file.sortableGameVersions : [])
+      .map(value => Number(value.gameVersionTypeID))
+      .filter(Number.isFinite));
+    return [
+      values.some(value => value.includes('fabric')) || loaderIds.has(4) ? 'fabric' : '',
+      values.some(value => value.includes('forge') && !value.includes('neoforge')) || loaderIds.has(1) ? 'forge' : '',
+      values.some(value => value.includes('neoforge')) || loaderIds.has(6) ? 'neoforge' : '',
+      values.some(value => value.includes('quilt')) || loaderIds.has(5) ? 'quilt' : '',
+    ].filter(Boolean);
+  };
+  const versions = files.map(file => {
+    const rawGameVersions = Array.isArray(file.gameVersions) ? file.gameVersions.map(String) : [];
+    return {
+      id: String(file.id || ''),
+      name: file.displayName || '',
+      versionNumber: file.fileName || '',
+      channel: Number(file.releaseType) === 3 ? 'alpha' : Number(file.releaseType) === 2 ? 'beta' : 'release',
+      gameVersions: [...new Set(rawGameVersions.filter(value => /^\d+\.\d+(?:\.\d+)?$/.test(value)))],
+      loaders: loadersForFile(file),
+      published: file.fileDate || '',
+      downloads: Number(file.downloadCount) || 0,
+      installable: Boolean(file.downloadUrl && file.isAvailable !== false && /\.zip$/i.test(String(file.fileName || ''))),
+    };
+  });
+  return {
+    project: {
+      name: project.name || String(projectId),
+      slug: project.slug || '',
+      description: project.summary || '',
+      body: body || project.summary || '',
+      downloads: Number(project.downloadCount) || 0,
+      followers: Number(project.thumbsUpCount) || 0,
+      iconUrl: project.logo?.url || null,
+      projectUrl: project.links?.websiteUrl || '',
+      categories,
+      loaders: [...new Set(versions.flatMap(version => version.loaders))],
+      gameVersions: [...new Set(versions.flatMap(version => version.gameVersions))],
+      clientSide: 'unknown',
+      serverSide: 'unknown',
+      links: [{ label: 'Project website', url: project.links?.websiteUrl || '' }].filter(link => /^https:\/\//i.test(link.url)),
+    },
+    gallery: (Array.isArray(project.screenshots) ? project.screenshots : []).map(image => ({
+      url: image?.url || '',
+      title: image?.title || '',
+      description: image?.description || '',
+    })),
+    versions,
+  };
+}
+
+async function getModrinthContentDetails(projectId, type) {
+  const headers = { 'User-Agent': 'BaldLauncher/0.1.0 (contact: none)' };
+  const encodedId = encodeURIComponent(projectId);
+  const [projectResponse, versionsResponse] = await Promise.all([
+    axios.get(`${MODRINTH_API}/project/${encodedId}`, { timeout: 15000, headers }),
+    axios.get(`${MODRINTH_API}/project/${encodedId}/version`, {
+      params: { limit: 100, offset: 0 },
+      timeout: 15000,
+      headers,
+    }),
+  ]);
+  const project = projectResponse.data || {};
+  const projectType = String(project.project_type || type || 'mod').toLowerCase();
+  const safeType = ['mod', 'modpack', 'datapack', 'resourcepack', 'shader', 'plugin'].includes(projectType)
+    ? projectType
+    : 'mod';
+  const links = [
+    ['Website', project.issues_url],
+    ['Source', project.source_url],
+    ['Wiki', project.wiki_url],
+    ['Discord', project.discord_url],
+  ].filter(([, url]) => /^https?:\/\//i.test(String(url || '')))
+    .map(([label, url]) => ({ label, url }));
+  return {
+    project: {
+      name: project.title || project.name || String(projectId),
+      slug: project.slug || '',
+      description: project.description || '',
+      body: project.body || project.description || '',
+      downloads: Number(project.downloads) || 0,
+      followers: Number(project.followers) || 0,
+      iconUrl: project.icon_url || null,
+      projectUrl: project.slug ? `https://modrinth.com/${safeType}/${encodeURIComponent(project.slug)}` : '',
+      categories: Array.isArray(project.categories) ? project.categories : [],
+      loaders: Array.isArray(project.loaders) ? project.loaders : [],
+      gameVersions: Array.isArray(project.game_versions) ? project.game_versions : [],
+      clientSide: project.client_side || 'unknown',
+      serverSide: project.server_side || 'unknown',
+      links,
+    },
+    gallery: (Array.isArray(project.gallery) ? project.gallery : []).map(image => ({
+      url: image?.url || '',
+      title: image?.title || '',
+      description: image?.description || '',
+    })),
+    versions: (Array.isArray(versionsResponse.data) ? versionsResponse.data : []).map(version => ({
+      id: String(version.id || ''),
+      name: version.name || '',
+      versionNumber: version.version_number || '',
+      channel: ['release', 'beta', 'alpha'].includes(version.version_type) ? version.version_type : 'release',
+      gameVersions: Array.isArray(version.game_versions) ? version.game_versions : [],
+      loaders: Array.isArray(version.loaders) ? version.loaders : [],
+      published: version.date_published || '',
+      downloads: Number(version.downloads) || 0,
+      installable: Array.isArray(version.files) && version.files.some(file => Boolean(file?.url)),
+    })),
+  };
+}
+
+async function getCurseForgeContentDetails(projectId) {
+  const apiKey = getCurseForgeApiKey();
+  if (!apiKey) throw new Error('Set CURSEFORGE_API_KEY in your user environment and restart Bald Launcher.');
+  const headers = { 'x-api-key': apiKey, Accept: 'application/json', 'User-Agent': 'BaldLauncher/0.1.0' };
+  const encodedId = encodeURIComponent(projectId);
+  const [projectResponse, descriptionResponse, filesResponse] = await Promise.all([
+    axios.get(`${CURSEFORGE_API}/mods/${encodedId}`, { timeout: 15000, headers }),
+    axios.get(`${CURSEFORGE_API}/mods/${encodedId}/description`, { timeout: 15000, headers }),
+    axios.get(`${CURSEFORGE_API}/mods/${encodedId}/files`, {
+      params: { gameId: 432, pageSize: 50, index: 0, sortField: 3, sortOrder: 'desc' },
+      timeout: 15000,
+      headers,
+    }),
+  ]);
+  const project = projectResponse.data?.data || {};
+  const files = Array.isArray(filesResponse.data?.data) ? filesResponse.data.data : [];
+  const versions = files.map(file => {
+    const rawGameVersions = Array.isArray(file.gameVersions) ? file.gameVersions.map(String) : [];
+    const loaderIds = new Set((Array.isArray(file.sortableGameVersions) ? file.sortableGameVersions : [])
+      .map(value => Number(value.gameVersionTypeID))
+      .filter(Number.isFinite));
+    const loaders = [
+      rawGameVersions.some(value => value.toLowerCase().includes('fabric')) || loaderIds.has(4) ? 'fabric' : '',
+      rawGameVersions.some(value => value.toLowerCase().includes('forge') && !value.toLowerCase().includes('neoforge')) || loaderIds.has(1) ? 'forge' : '',
+      rawGameVersions.some(value => value.toLowerCase().includes('neoforge')) || loaderIds.has(6) ? 'neoforge' : '',
+      rawGameVersions.some(value => value.toLowerCase().includes('quilt')) || loaderIds.has(5) ? 'quilt' : '',
+    ].filter(Boolean);
+    return {
+      id: String(file.id || ''),
+      name: file.displayName || '',
+      versionNumber: file.fileName || '',
+      channel: Number(file.releaseType) === 3 ? 'alpha' : Number(file.releaseType) === 2 ? 'beta' : 'release',
+      gameVersions: [...new Set(rawGameVersions.filter(value => /^\d+\.\d+(?:\.\d+)?$/.test(value)))],
+      loaders,
+      published: file.fileDate || '',
+      downloads: Number(file.downloadCount) || 0,
+      installable: Boolean(file.downloadUrl && file.isAvailable !== false),
+    };
+  });
+  const links = [{ label: 'Project website', url: project.links?.websiteUrl || '' }]
+    .filter(link => /^https?:\/\//i.test(link.url));
+  return {
+    project: {
+      name: project.name || String(projectId),
+      slug: project.slug || '',
+      description: project.summary || '',
+      body: String(descriptionResponse.data?.data || project.summary || ''),
+      downloads: Number(project.downloadCount) || 0,
+      followers: Number(project.thumbsUpCount) || 0,
+      iconUrl: project.logo?.url || null,
+      projectUrl: project.links?.websiteUrl || '',
+      categories: (Array.isArray(project.categories) ? project.categories : []).map(category => category.name).filter(Boolean),
+      loaders: [...new Set(versions.flatMap(version => version.loaders))],
+      gameVersions: [...new Set(versions.flatMap(version => version.gameVersions))],
+      clientSide: 'unknown',
+      serverSide: 'unknown',
+      links,
+    },
+    gallery: (Array.isArray(project.screenshots) ? project.screenshots : []).map(image => ({
+      url: image?.url || '',
+      title: image?.title || '',
+      description: image?.description || '',
+    })),
+    versions,
+  };
 }
 
 async function getModpackProjectIcon(source, projectId) {
@@ -10043,29 +10714,402 @@ function hasServerInstallableModrinthFiles(manifest) {
     || files.length === 0;
 }
 
-ipcMain.handle('launcher:search-modpacks', async (_event, { query = '', source = 'modrinth', page = 1, mcVersion = '', loader = '' } = {}) => {
+ipcMain.handle('launcher:search-modpacks', async (_event, { query = '', source = 'modrinth', page = 1, sort = 'relevance', limit = 20 } = {}) => {
   try {
     const provider = source === 'curseforge' ? 'curseforge' : 'modrinth';
-    const offset = Math.max(0, Number(page) - 1) * 20;
+    const pageNumber = Math.max(1, Math.floor(Number(page) || 1));
+    const pageSize = [10, 20, 50].includes(Number(limit)) ? Number(limit) : 20;
+    const offset = (pageNumber - 1) * pageSize;
+    const sortOrder = ['relevance', 'downloads', 'updated', 'follows'].includes(sort) ? sort : 'relevance';
     if (provider === 'curseforge') {
       const apiKey = getCurseForgeApiKey();
       if (!apiKey) throw new Error('Set CURSEFORGE_API_KEY in your user environment and restart Bald Launcher.');
       const response = await axios.get(`${CURSEFORGE_API}/mods/search`, {
-        params: { gameId: 432, classId: 4471, searchFilter: String(query || '').trim() || undefined, gameVersion: mcVersion || undefined, modLoaderType: getCurseForgeLoaderType(loader) || undefined, pageSize: 20, index: offset, sortField: query ? undefined : 2, sortOrder: query ? undefined : 'desc' },
+        params: {
+          gameId: 432,
+          classId: 4471,
+          searchFilter: String(query || '').trim() || undefined,
+          pageSize,
+          index: offset,
+          sortField: sortOrder === 'downloads' ? 6 : sortOrder === 'updated' ? 3 : sortOrder === 'follows' ? 2 : undefined,
+          sortOrder: sortOrder === 'relevance' ? undefined : 'desc',
+        },
         timeout: 15000, headers: { 'x-api-key': apiKey, 'User-Agent': 'BaldLauncher/0.1.0' },
       });
-      return { ok: true, source: provider, hits: (response.data?.data || []).map(hit => ({ id: String(hit.id), name: hit.name, desc: hit.summary || '', iconUrl: hit.logo?.url || null, downloads: hit.downloadCount || 0, source: provider, projectUrl: hit.links?.websiteUrl || '', minecraftVersion: mcVersion, loader: loader || 'fabric' })), page: Number(page), totalHits: Number(response.data?.pagination?.totalCount) || 0 };
+      return {
+        ok: true,
+        source: provider,
+        hits: (response.data?.data || []).map(hit => ({
+          id: String(hit.id),
+          name: hit.name,
+          author: Array.isArray(hit.authors) && hit.authors.length ? hit.authors.map(author => author.name).filter(Boolean).join(', ') : 'Unknown creator',
+          desc: hit.summary || '',
+          iconUrl: hit.logo?.url || null,
+          downloads: Number(hit.downloadCount) || 0,
+          followers: Number(hit.thumbsUpCount) || 0,
+          updated: hit.dateModified || '',
+          categories: Array.isArray(hit.categories) ? hit.categories.map(category => category.name).filter(Boolean) : [],
+          loaders: [],
+          clientSide: 'unknown',
+          serverSide: 'unknown',
+          source: provider,
+          projectUrl: hit.links?.websiteUrl || '',
+        })),
+        page: pageNumber,
+        totalHits: Number(response.data?.pagination?.totalCount) || 0,
+      };
     }
-    const facets = [['project_type:modpack']];
-    if (mcVersion) facets.push([`versions:${mcVersion}`]);
-    if (loader) facets.push([`categories:${getModpackLoaderKey(loader)}`]);
     const response = await axios.get(`${MODRINTH_API}/search`, {
-      params: { query: String(query || '').trim() || undefined, facets: JSON.stringify(facets), limit: 20, offset },
+      params: {
+        query: String(query || '').trim() || undefined,
+        facets: JSON.stringify([['project_type:modpack']]),
+        index: sortOrder,
+        limit: pageSize,
+        offset,
+      },
       timeout: 15000, headers: { 'User-Agent': 'BaldLauncher/0.1.0 (contact: none)' },
     });
-    return { ok: true, source: provider, hits: (response.data?.hits || []).map(hit => ({ id: String(hit.project_id), name: hit.title, desc: hit.description || '', iconUrl: hit.icon_url || null, downloads: hit.downloads || 0, source: provider, projectUrl: `https://modrinth.com/modpack/${encodeURIComponent(hit.slug || hit.project_id)}`, minecraftVersion: mcVersion, loader: loader || 'fabric' })), page: Number(page), totalHits: Number(response.data?.total_hits) || 0 };
+    return {
+      ok: true,
+      source: provider,
+      hits: (response.data?.hits || []).map(hit => ({
+        id: String(hit.project_id),
+        name: hit.title,
+        author: hit.author || 'Unknown creator',
+        desc: hit.description || '',
+        iconUrl: hit.icon_url || null,
+        downloads: Number(hit.downloads) || 0,
+        followers: Number(hit.follows) || 0,
+        updated: hit.date_modified || '',
+        categories: Array.isArray(hit.categories) ? hit.categories : [],
+        loaders: Array.isArray(hit.categories) ? hit.categories.filter(category => ['fabric', 'forge', 'neoforge', 'quilt'].includes(String(category).toLowerCase())) : [],
+        clientSide: hit.client_side || 'unknown',
+        serverSide: hit.server_side || 'unknown',
+        source: provider,
+        projectUrl: `https://modrinth.com/modpack/${encodeURIComponent(hit.slug || hit.project_id)}`,
+      })),
+      page: pageNumber,
+      totalHits: Number(response.data?.total_hits) || 0,
+    };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error), hits: [] };
+  }
+});
+
+ipcMain.handle('launcher:get-modpack-details', async (_event, { source = 'modrinth', projectId = '' } = {}) => {
+  try {
+    const id = String(projectId || '').trim();
+    if (!id) throw new Error('A modpack project is required.');
+    const details = source === 'curseforge'
+      ? await getCurseForgeModpackDetails(id)
+      : await getModrinthModpackDetails(id);
+    return { ok: true, ...details };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+});
+
+ipcMain.handle('launcher:get-content-details', async (_event, { source = 'modrinth', projectId = '', type = 'mod' } = {}) => {
+  try {
+    const id = String(projectId || '').trim();
+    if (!id) throw new Error('A content project is required.');
+    const details = source === 'curseforge'
+      ? await getCurseForgeContentDetails(id)
+      : await getModrinthContentDetails(id, String(type || 'mod'));
+    return { ok: true, ...details };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+});
+
+const modpackCrc32Table = new Uint32Array(256);
+for (let index = 0; index < modpackCrc32Table.length; index += 1) {
+  let value = index;
+  for (let bit = 0; bit < 8; bit += 1) value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
+  modpackCrc32Table[index] = value >>> 0;
+}
+
+async function getModpackFileFingerprint(filePath) {
+  const sha1 = crypto.createHash('sha1');
+  let crc32 = 0xffffffff;
+  let size = 0;
+  await new Promise((resolve, reject) => {
+    const stream = fs.createReadStream(filePath);
+    stream.on('error', reject);
+    stream.on('data', chunk => {
+      size += chunk.length;
+      sha1.update(chunk);
+      for (const byte of chunk) crc32 = modpackCrc32Table[(crc32 ^ byte) & 0xff] ^ (crc32 >>> 8);
+    });
+    stream.on('end', resolve);
+  });
+  return {
+    sha1: sha1.digest('hex'),
+    crc32: ((crc32 ^ 0xffffffff) >>> 0).toString(16).padStart(8, '0'),
+    size,
+  };
+}
+
+async function getInstalledModpackFileManifest(profile, pack, profileRoot) {
+  const linkedEntries = (profile.mods || []).filter(entry => entry.modpack
+    && (entry.modpackBundleId === pack.id || (entry.source === pack.source && entry.modpackProjectId === pack.projectId)));
+  const paths = new Set([
+    ...(pack.files || []),
+    ...(pack.fileManifest || []).map(item => item.path),
+    ...linkedEntries.map(getModpackContentRelativePath),
+  ].map(normalizeModpackRelativePath).filter(Boolean));
+  const detached = new Set((pack.detachedPaths || []).map(item => item.toLowerCase()));
+  const result = [];
+  const files = [...paths].filter(filePath => !detached.has(filePath.toLowerCase()));
+  for (let index = 0; index < files.length; index += 4) {
+    const batch = await Promise.all(files.slice(index, index + 4).map(async filePath => {
+      const activePath = path.resolve(profileRoot, ...filePath.split('/'));
+      if (!activePath.startsWith(`${path.resolve(profileRoot)}${path.sep}`)) return null;
+      const disabledPath = `${activePath}.disabled`;
+      const target = fs.existsSync(activePath) ? activePath : fs.existsSync(disabledPath) ? disabledPath : '';
+      if (!target) return { path: filePath, missing: true, size: null, sha1: '', crc32: '' };
+      return { path: filePath, ...await getModpackFileFingerprint(target) };
+    }));
+    result.push(...batch.filter(Boolean));
+  }
+  return result;
+}
+
+async function getModpackArchiveFileManifest(source, archivePath, manifest, resolvedCurseForgeFiles = null) {
+  const files = new Map();
+  if (source === 'modrinth') {
+    for (const file of Array.isArray(manifest.files) ? manifest.files : []) {
+      if (file?.env?.client === 'unsupported') continue;
+      const relative = normalizeModpackRelativePath(file?.path);
+      if (!relative) throw new Error(`Unsafe modpack path: ${String(file?.path || '')}`);
+      const url = Array.isArray(file.downloads) ? file.downloads.find(item => /^https?:\/\//i.test(item)) : '';
+      if (!url) continue;
+      const sha1 = /^[a-f0-9]{40}$/i.test(String(file.hashes?.sha1 || '')) ? String(file.hashes.sha1).toLowerCase() : '';
+      const size = Number(file.fileSize);
+      files.set(relative.toLowerCase(), {
+        path: relative,
+        sha1,
+        crc32: '',
+        size: Number.isSafeInteger(size) && size >= 0 ? size : null,
+      });
+    }
+  } else {
+    const apiKey = getCurseForgeApiKey();
+    for (const file of Array.isArray(manifest.files) ? manifest.files : []) {
+      const cacheKey = `${file.projectID}:${file.fileID}`;
+      let data = resolvedCurseForgeFiles?.get(cacheKey);
+      if (!data) {
+        const detail = await axios.get(`${CURSEFORGE_API}/mods/${encodeURIComponent(file.projectID)}/files/${encodeURIComponent(file.fileID)}`, {
+          timeout: 15000,
+          headers: { 'x-api-key': apiKey, 'User-Agent': 'BaldLauncher/0.1.0' },
+        });
+        data = detail.data?.data;
+        if (data) resolvedCurseForgeFiles?.set(cacheKey, data);
+      }
+      if (!data?.downloadUrl) continue;
+      const fileName = path.basename(String(data.fileName || `mod-${file.fileID}.jar`));
+      const relative = normalizeModpackRelativePath(`mods/${fileName}`);
+      if (!relative) throw new Error('The CurseForge archive contains an unsafe mod filename.');
+      const size = Number(data.fileLength);
+      const sha1 = Array.isArray(data.hashes)
+        ? String(data.hashes.find(hash => Number(hash?.algo) === 1)?.value || '').toLowerCase()
+        : '';
+      files.set(relative.toLowerCase(), {
+        path: relative,
+        sha1: /^[a-f0-9]{40}$/i.test(sha1) ? sha1 : '',
+        crc32: '',
+        size: Number.isSafeInteger(size) && size >= 0 ? size : null,
+      });
+    }
+  }
+
+  await inspectMrpackOverrides(archivePath);
+  const archive = new AdmZip(archivePath);
+  for (const entry of archive.getEntries()) {
+    if (entry.isDirectory) continue;
+    const entryName = String(entry.entryName || '').replace(/\\/g, '/');
+    if (!entryName.startsWith('overrides/')) continue;
+    const relative = normalizeModpackRelativePath(entryName.slice('overrides/'.length));
+    if (!relative) throw new Error(`Unsafe modpack override path: ${entryName}`);
+    const crc = Number(entry.header?.crc);
+    const size = Number(entry.header?.size);
+    files.set(relative.toLowerCase(), {
+      path: relative,
+      sha1: '',
+      crc32: Number.isSafeInteger(crc) && crc >= 0 ? crc.toString(16).padStart(8, '0') : '',
+      size: Number.isSafeInteger(size) && size >= 0 ? size : null,
+    });
+  }
+  return normalizeModpackFileManifest([...files.values()]);
+}
+
+ipcMain.handle('launcher:preview-modpack-update', async (_event, payload = {}) => {
+  let archivePath = '';
+  try {
+    for (const [token, preview] of pendingModpackUpdatePreviews) {
+      if (preview.expiresAt > Date.now()) continue;
+      pendingModpackUpdatePreviews.delete(token);
+      if (preview.archivePath && fs.existsSync(preview.archivePath)) fs.rmSync(preview.archivePath, { force: true });
+    }
+    const profile = launcherState.profiles.find(item => item.id === String(payload.profileId || ''));
+    if (!profile) throw new Error('Profile not found.');
+    const pack = (profile.modpacks || []).find(item => item.id === String(payload.modpackId || ''));
+    if (!pack || pack.source === 'local') throw new Error('The linked modpack was not found in this profile.');
+    const versionId = String(payload.versionId || '');
+    if (!versionId) throw new Error('A modpack release is required for the preview.');
+    const mcVersion = pack.minecraftVersion || profile.mcVersion;
+    const loader = getModpackLoaderKey(pack.loader || profile.loader);
+    let archiveUrl = '';
+    let expectedSha1 = '';
+    let latestVersion = '';
+    if (pack.source === 'modrinth') {
+      const versions = await getModrinthModpackVersions(pack.projectId, mcVersion, loader, versionId);
+      const version = selectModrinthModpackVersion(versions, mcVersion, loader, versionId);
+      if (!version) throw new Error(`No ${loader} modpack release supports Minecraft ${mcVersion}.`);
+      const file = version.files.find(item => item.primary !== false && /\.mrpack$/i.test(item.filename || ''))
+        || version.files.find(item => /\.mrpack$/i.test(item.filename || ''));
+      if (!file?.url) throw new Error('The selected release does not provide a downloadable .mrpack file.');
+      archiveUrl = file.url;
+      expectedSha1 = String(file.hashes?.sha1 || '').toLowerCase();
+      latestVersion = String(version.version_number || version.name || '');
+    } else {
+      const file = await getCurseForgeModpackFile(pack.projectId, mcVersion, loader, versionId);
+      if (!file) throw new Error(`No ${loader} modpack release supports Minecraft ${mcVersion}.`);
+      archiveUrl = file.downloadUrl;
+      latestVersion = String(file.displayName || file.fileName || '');
+    }
+    if (!archiveUrl) throw new Error('The selected release does not have a downloadable archive.');
+    archivePath = path.join(app.getPath('temp'), `bald-modpack-preview-${crypto.randomUUID()}.zip`);
+    const archiveHash = await downloadToFile(archiveUrl, archivePath, `${pack.name} update preview`);
+    if (expectedSha1 && archiveHash.toLowerCase() !== expectedSha1) {
+      throw new Error('The downloaded modpack archive failed SHA-1 verification.');
+    }
+    const manifestName = pack.source === 'modrinth' ? 'modrinth.index.json' : 'manifest.json';
+    const manifest = JSON.parse((await readMrpackEntry(archivePath, manifestName)).toString('utf8'));
+    if (pack.source === 'modrinth') {
+      if (manifest.game !== 'minecraft' || Number(manifest.formatVersion) !== 1) throw new Error('Unsupported Modrinth modpack format.');
+      validateModrinthPackDependencies(manifest.dependencies || {}, mcVersion, loader, false);
+    } else if (String(manifest.manifestType || '') !== 'minecraftModpack') {
+      throw new Error('Unsupported CurseForge modpack format.');
+    }
+    const nextFiles = await getModpackArchiveFileManifest(pack.source, archivePath, manifest);
+    const currentFiles = await getInstalledModpackFileManifest(profile, pack, getMinecraftRootFor(profile));
+    const diff = classifyModpackFileChanges(currentFiles, nextFiles, pack.detachedPaths);
+    const token = crypto.randomUUID();
+    pendingModpackUpdatePreviews.set(token, {
+      archivePath,
+      archiveHash,
+      profileId: profile.id,
+      modpackId: pack.id,
+      source: pack.source,
+      projectId: pack.projectId,
+      versionId,
+      fileManifest: nextFiles,
+      expiresAt: Date.now() + 30 * 60 * 1000,
+    });
+    archivePath = '';
+    return {
+      ok: true,
+      token,
+      versionId,
+      version: latestVersion,
+      diff,
+      detachedCount: (pack.detachedPaths || []).length,
+    };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  } finally {
+    if (archivePath && fs.existsSync(archivePath)) fs.rmSync(archivePath, { force: true });
+  }
+});
+
+ipcMain.handle('launcher:cancel-modpack-update-preview', async (_event, payload = {}) => {
+  const token = String(payload.token || '');
+  const preview = pendingModpackUpdatePreviews.get(token);
+  if (preview) {
+    pendingModpackUpdatePreviews.delete(token);
+    if (preview.archivePath && fs.existsSync(preview.archivePath)) fs.rmSync(preview.archivePath, { force: true });
+  }
+  return { ok: true };
+});
+
+ipcMain.handle('launcher:get-modpack-update', async (_event, payload = {}) => {
+  try {
+    const profile = launcherState.profiles.find(item => item.id === String(payload.profileId || ''));
+    if (!profile) throw new Error('Profile not found.');
+    const pack = (profile.modpacks || []).find(item => item.id === String(payload.modpackId || ''));
+    if (!pack || pack.source === 'local') throw new Error('The linked modpack was not found in this profile.');
+    let latest = null;
+    if (pack.source === 'modrinth') {
+      const versions = await getModrinthModpackVersions(pack.projectId, pack.minecraftVersion || profile.mcVersion, pack.loader || profile.loader);
+      latest = versions.find(item => Array.isArray(item.files) && item.files.some(file => /\.mrpack$/i.test(String(file?.filename || '')))) || null;
+      if (latest) {
+        latest = {
+          id: String(latest.id || ''),
+          version: String(latest.version_number || latest.name || ''),
+        };
+      }
+    } else {
+      const file = await getCurseForgeModpackFile(pack.projectId, pack.minecraftVersion || profile.mcVersion, pack.loader || profile.loader);
+      if (file) latest = { id: String(file.id || ''), version: String(file.displayName || file.fileName || '') };
+    }
+    if (!latest?.id) throw new Error('No compatible installable release was found for this modpack.');
+    return {
+      ok: true,
+      updateAvailable: Boolean(latest?.id && latest.id !== pack.versionId),
+      latestVersionId: latest?.id || '',
+      latestVersion: latest?.version || '',
+    };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+});
+
+ipcMain.handle('launcher:unlink-modpack', async (_event, payload = {}) => {
+  try {
+    const profile = launcherState.profiles.find(item => item.id === String(payload.profileId || ''));
+    if (!profile) throw new Error('Profile not found.');
+    const result = unlinkModpackFromProfile(profile, payload.modpackId);
+    scheduleStateWrite();
+    return { ok: true, ...result };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+});
+
+ipcMain.handle('launcher:detach-modpack-item', async (_event, payload = {}) => {
+  try {
+    const profile = launcherState.profiles.find(item => item.id === String(payload.profileId || ''));
+    if (!profile) throw new Error('Profile not found.');
+    const result = detachModpackItem(profile, payload.modpackId, payload.itemId);
+    scheduleStateWrite();
+    return { ok: true, ...result };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+});
+
+ipcMain.handle('launcher:create-modpack-capsule', async (_event, payload = {}) => {
+  try {
+    const profile = launcherState.profiles.find(item => item.id === String(payload.profileId || ''));
+    if (!profile) throw new Error('Profile not found.');
+    const result = createLocalModpackCapsule(profile, payload.itemIds, payload.name);
+    scheduleStateWrite();
+    return { ok: true, ...result };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+});
+
+ipcMain.handle('launcher:delete-modpack', async (_event, payload = {}) => {
+  try {
+    const profile = launcherState.profiles.find(item => item.id === String(payload.profileId || ''));
+    if (!profile) throw new Error('Profile not found.');
+    const result = deleteModpackFromProfile(profile, getMinecraftRootFor(profile), payload.modpackId);
+    scheduleStateWrite();
+    return { ok: true, ...result, state: launcherState };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 });
 
@@ -10079,20 +11123,23 @@ ipcMain.handle('launcher:install-modpack-to-server', async (_event, payload = {}
     if (['starting', 'process-alive', 'running'].includes(String(server.runtime?.lastKnownState || ''))) throw new Error('Stop the server before installing a modpack.');
     const source = payload.source === 'curseforge' ? 'curseforge' : 'modrinth';
     const projectId = String(payload.projectId || payload.id || '');
+    const versionId = String(payload.versionId || '');
     if (!projectId) throw new Error('A modpack project is required.');
     const mcVersion = String(server.mcVersion);
     const loader = getModpackLoaderKey(server.loader || server.serverType);
     let archiveUrl = '';
     let packName = String(payload.name || projectId);
     if (source === 'modrinth') {
-      const versions = await getModrinthModpackVersions(projectId, mcVersion, loader);
-      const version = versions[0];
+      const versions = await getModrinthModpackVersions(projectId, mcVersion, loader, versionId);
+      const version = selectModrinthModpackVersion(versions, mcVersion, loader, versionId);
       if (!version) throw new Error(`No ${loader} modpack release supports Minecraft ${mcVersion}.`);
-      const file = version.files.find(item => item.primary !== false && /\.mrpack$/i.test(item.filename || '')) || version.files[0];
+      const file = version.files.find(item => item.primary !== false && /\.mrpack$/i.test(item.filename || ''))
+        || version.files.find(item => /\.mrpack$/i.test(item.filename || ''));
+      if (!file?.url) throw new Error('The selected Modrinth release does not provide a downloadable .mrpack file.');
       archiveUrl = file.url;
       packName = version.name || packName;
     } else {
-      const file = await getCurseForgeModpackFile(projectId, mcVersion, loader);
+      const file = await getCurseForgeModpackFile(projectId, mcVersion, loader, versionId);
       if (!file) throw new Error(`No ${loader} modpack release supports Minecraft ${mcVersion}.`);
       archiveUrl = file.downloadUrl;
       packName = file.displayName || packName;
@@ -10158,10 +11205,31 @@ ipcMain.handle('launcher:install-modpack-to-profile', async (_event, payload = {
   let profilePersisted = false;
   if (profileImportInProgress) return { ok: false, error: 'A profile import or modpack install is already in progress.' };
   profileImportInProgress = true;
+  let previewArchive = null;
   try {
     const source = payload.source === 'curseforge' ? 'curseforge' : 'modrinth';
     const projectId = String(payload.projectId || '');
+    const versionId = String(payload.versionId || '');
     if (!projectId) throw new Error('A modpack project is required.');
+    const previewToken = String(payload.previewToken || '');
+    if (previewToken) {
+      previewArchive = pendingModpackUpdatePreviews.get(previewToken) || null;
+      if (!previewArchive || previewArchive.expiresAt <= Date.now()) {
+        if (previewArchive?.archivePath && fs.existsSync(previewArchive.archivePath)) fs.rmSync(previewArchive.archivePath, { force: true });
+        pendingModpackUpdatePreviews.delete(previewToken);
+        previewArchive = null;
+        throw new Error('The update preview expired. Preview the update again before applying it.');
+      }
+      if (previewArchive.profileId !== String(payload.profileId || '')
+        || previewArchive.source !== source
+        || previewArchive.projectId !== projectId
+        || previewArchive.versionId !== versionId) {
+        throw new Error('The update preview no longer matches this modpack release.');
+      }
+      pendingModpackUpdatePreviews.delete(previewToken);
+      archivePath = previewArchive.archivePath;
+    }
+    const modpackBundleId = `modpack:${source}:${projectId}`;
     const mcVersion = String(payload.mcVersion || '1.21.1');
     const loader = getModpackLoaderKey(payload.loader || 'fabric');
     const oneClientInstall = payload.optimizationKind === 'oneclient';
@@ -10184,16 +11252,18 @@ ipcMain.handle('launcher:install-modpack-to-profile', async (_event, payload = {
     let version = null;
     let archiveFile = null;
     if (source === 'modrinth') {
-      const versions = await getModrinthModpackVersions(projectId, mcVersion, loader);
-      version = versions[0];
+      const versions = await getModrinthModpackVersions(projectId, mcVersion, loader, versionId);
+      version = selectModrinthModpackVersion(versions, mcVersion, loader, versionId);
       if (!version) throw new Error(`No ${loader} modpack release supports Minecraft ${mcVersion}.`);
-      archiveFile = version.files.find(item => item.primary !== false && /\.mrpack$/i.test(item.filename || '')) || version.files[0];
+      archiveFile = version.files.find(item => item.primary !== false && /\.mrpack$/i.test(item.filename || ''))
+        || version.files.find(item => /\.mrpack$/i.test(item.filename || ''));
       archiveUrl = archiveFile?.url || '';
       if (!archiveUrl) throw new Error('The selected Modrinth release does not provide a downloadable .mrpack file.');
       packName = version.name || packName;
     } else {
-      const file = await getCurseForgeModpackFile(projectId, mcVersion, loader);
+      const file = await getCurseForgeModpackFile(projectId, mcVersion, loader, versionId);
       if (!file) throw new Error(`No ${loader} modpack release supports Minecraft ${mcVersion}.`);
+      version = file;
       archiveUrl = file.downloadUrl;
       packName = file.displayName || packName;
     }
@@ -10240,6 +11310,8 @@ ipcMain.handle('launcher:install-modpack-to-profile', async (_event, payload = {
     createdProfile = !existingProfile;
     if (!existingProfile) profile.folderName = getProfileFolderName(profile.name, profile.id);
     profileRoot = getMinecraftRootFor(profile);
+    const previousPack = (profile.modpacks || []).find(item => item.id === modpackBundleId);
+    const detachedPaths = [...new Set((previousPack?.detachedPaths || []).map(normalizeModpackRelativePath).filter(Boolean))];
     if (createdProfile && fs.existsSync(profileRoot)) throw new Error('The new profile folder already exists; no files were changed.');
     if (createdProfile) {
       fs.mkdirSync(path.dirname(profileRoot), { recursive: true });
@@ -10249,8 +11321,10 @@ ipcMain.handle('launcher:install-modpack-to-profile', async (_event, payload = {
       fs.mkdirSync(profileRoot, { recursive: true });
     }
     ensureLauncherGameFolders(profileRoot);
-    archivePath = path.join(profileRoot, `.bald-modpack-${crypto.randomUUID()}.zip`);
-    const archiveHash = await downloadToFile(
+    if (!previewArchive) {
+      archivePath = path.join(profileRoot, `.bald-modpack-${crypto.randomUUID()}.zip`);
+    }
+    const archiveHash = previewArchive?.archiveHash || await downloadToFile(
       archiveUrl,
       archivePath,
       `${packName} modpack`,
@@ -10277,6 +11351,11 @@ ipcMain.handle('launcher:install-modpack-to-profile', async (_event, payload = {
         if (!profile.loaderVersion) throw new Error('The OneClient archive contains an invalid Fabric loader version.');
       }
     }
+    const resolvedCurseForgeFiles = new Map();
+    const fileManifest = previewArchive?.fileManifest
+      || await getModpackArchiveFileManifest(source, archivePath, manifest, resolvedCurseForgeFiles);
+    const detachedPathSet = new Set(detachedPaths.map(item => item.toLowerCase()));
+    const managedFileManifest = fileManifest.filter(item => !detachedPathSet.has(item.path.toLowerCase()));
     stagingRoot = path.join(profileRoot, `.bald-modpack-staging-${crypto.randomUUID()}`);
     fs.mkdirSync(stagingRoot, { recursive: true });
     let installed = 0;
@@ -10379,19 +11458,32 @@ ipcMain.handle('launcher:install-modpack-to-profile', async (_event, payload = {
     } else {
       const apiKey = getCurseForgeApiKey();
       for (const file of Array.isArray(manifest.files) ? manifest.files : []) {
-        const detail = await axios.get(`${CURSEFORGE_API}/mods/${encodeURIComponent(file.projectID)}/files/${encodeURIComponent(file.fileID)}`, { timeout: 15000, headers: { 'x-api-key': apiKey, 'User-Agent': 'BaldLauncher/0.1.0' } });
-        const url = detail.data?.data?.downloadUrl;
+        const cacheKey = `${file.projectID}:${file.fileID}`;
+        let data = resolvedCurseForgeFiles.get(cacheKey);
+        if (!data) {
+          const detail = await axios.get(`${CURSEFORGE_API}/mods/${encodeURIComponent(file.projectID)}/files/${encodeURIComponent(file.fileID)}`, { timeout: 15000, headers: { 'x-api-key': apiKey, 'User-Agent': 'BaldLauncher/0.1.0' } });
+          data = detail.data?.data;
+        }
+        const url = data?.downloadUrl;
         if (!url) continue;
-        const destination = path.join(stagingRoot, 'mods', path.basename(detail.data.data.fileName || `mod-${file.fileID}.jar`));
+        const destination = path.join(stagingRoot, 'mods', path.basename(data.fileName || `mod-${file.fileID}.jar`));
         await downloadToFile(url, destination, `${packName} · ${path.basename(destination)}`);
         modpackMods.push({ fileName: path.basename(destination), relative: `mods/${path.basename(destination)}`, source: 'curseforge', fileId: String(file.fileID), iconUrl: packIconUrl });
         installed += 1;
       }
       await extractMrpackOverrides(archivePath, stagingRoot);
     }
+    const previousBundleEntries = (profile.mods || []).filter(item => item.modpack
+      && (item.modpackBundleId === modpackBundleId
+        || (item.source === source && item.modpackProjectId === projectId)));
+    const getPreviousBundlePath = item => item.modpackPath || `${
+      item.type === 'resourcepack' ? 'resourcepacks' : item.type === 'shader' ? 'shaderpacks' : item.type === 'datapack' ? 'datapacks' : 'mods'
+    }/${item.fileName}`;
+    removeDetachedModpackStagedFiles(stagingRoot, detachedPaths);
     emitProfileImportProgress({ phase: 'install', message: `Installing ${packName} into the separate profile…`, percent: 98 });
     for (const entry of fs.readdirSync(stagingRoot, { withFileTypes: true })) fs.cpSync(path.join(stagingRoot, entry.name), path.join(profileRoot, entry.name), { recursive: true, force: true });
-    const trackedPaths = new Set((profile.mods || []).map(item => String(item.fileName || '').toLowerCase()));
+    const retainedEntries = (profile.mods || []).filter(item => !previousBundleEntries.includes(item));
+    const trackedPaths = new Set(retainedEntries.map(getModpackContentRelativePath).filter(Boolean).map(item => item.toLowerCase()));
     const extractedEntries = [];
     const collectExtracted = directory => {
       for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
@@ -10409,10 +11501,26 @@ ipcMain.handle('launcher:install-modpack-to-profile', async (_event, payload = {
         modpackMods.push({ fileName: path.basename(relative), relative, source, iconUrl: packIconUrl });
       }
     }
+    for (const item of modpackMods) {
+      const relativePath = String(item.relative || '').replace(/\\/g, '/');
+      if (detachedPathSet.has(relativePath.toLowerCase())) continue;
+      const previous = previousBundleEntries.find(entry => getPreviousBundlePath(entry).toLowerCase() === relativePath.toLowerCase());
+      if (previous?.enabled !== false) continue;
+      const activePath = path.resolve(profileRoot, ...relativePath.split('/'));
+      if (!activePath.startsWith(`${path.resolve(profileRoot)}${path.sep}`)) throw new Error('The modpack contains an unsafe content path.');
+      const disabledPath = `${activePath}.disabled`;
+      if (fs.existsSync(disabledPath)) {
+        const stats = fs.lstatSync(disabledPath);
+        if (!stats.isFile() || stats.isSymbolicLink()) throw new Error('A disabled pack file could not be safely replaced.');
+        fs.rmSync(disabledPath);
+      }
+      if (fs.existsSync(activePath)) fs.renameSync(activePath, disabledPath);
+    }
     const markerEntries = modpackMods
-      .filter(item => !trackedPaths.has(item.fileName.toLowerCase()))
+      .filter(item => !detachedPathSet.has(String(item.relative || '').toLowerCase())
+        && !trackedPaths.has(String(item.relative || '').toLowerCase()))
       .map(item => normalizeInstalledContent({
-        id: `modpack:${source}:${projectId}:${item.fileName}`,
+        id: `${modpackBundleId}:${item.relative}`,
         name: item.fileName.replace(/\.(jar|zip)$/i, ''),
         type: item.relative.toLowerCase().startsWith('resourcepacks/')
           ? 'resourcepack'
@@ -10430,10 +11538,50 @@ ipcMain.handle('launcher:install-modpack-to-profile', async (_event, payload = {
         loader,
         enabled: true,
         modpack: true,
+        modpackBundleId,
         modpackName: packName,
         modpackProjectId: projectId,
+        modpackVersionId: String(version?.id || ''),
+        modpackVersion: String(version?.version_number || version?.displayName || version?.fileName || ''),
+        modpackPath: item.relative,
+        modpackSha1: managedFileManifest.find(file => file.path.toLowerCase() === String(item.relative || '').toLowerCase())?.sha1 || '',
+        modpackCrc32: managedFileManifest.find(file => file.path.toLowerCase() === String(item.relative || '').toLowerCase())?.crc32 || '',
       }));
-    profile.mods = [...(profile.mods || []), ...markerEntries];
+    profile.mods = [...retainedEntries, ...markerEntries];
+    const nextPackPaths = new Set(managedFileManifest.map(item => item.path.toLowerCase()));
+    const previousPackPaths = [
+      ...(previousPack?.files || []),
+      ...(previousPack?.fileManifest || []).map(item => item.path),
+      ...previousBundleEntries.map(getPreviousBundlePath),
+    ];
+    const protectedPaths = [
+      ...retainedEntries.map(getModpackContentRelativePath),
+      ...detachedPaths,
+      ...(profile.modpacks || []).filter(item => item.id !== modpackBundleId)
+        .flatMap(item => [
+          ...(Array.isArray(item.files) ? item.files : []),
+          ...(Array.isArray(item.fileManifest) ? item.fileManifest.map(file => file.path) : []),
+        ]),
+    ];
+    const removedPaths = [...new Set(previousPackPaths.map(normalizeModpackRelativePath).filter(Boolean))]
+      .filter(filePath => !nextPackPaths.has(filePath.toLowerCase()));
+    removeModpackOwnedFiles(profileRoot, removedPaths, protectedPaths);
+    profile.modpacks = (profile.modpacks || []).filter(item => item.id !== modpackBundleId);
+    profile.modpacks.push({
+      id: modpackBundleId,
+      source,
+      projectId,
+      name: packName,
+      iconUrl: packIconUrl,
+      versionId: String(version?.id || ''),
+      version: String(version?.version_number || version?.displayName || version?.fileName || ''),
+      minecraftVersion: mcVersion,
+      loader,
+      installedAt: now,
+      files: managedFileManifest.map(item => item.path),
+      fileManifest: managedFileManifest,
+      detachedPaths,
+    });
     profile.modpackIconUrl = oneClientInstall ? null : packIconUrl || profile.modpackIconUrl || null;
     if (oneClientInstall) profile.optimizationReady = true;
     profile.updatedAt = now;
@@ -12166,7 +13314,7 @@ ipcMain.handle('launcher:export-resource-pack', async (_event, payload) => {
     zip.writeZip(filePath);
     if (payload?.install) {
       const profile = getActiveProfile();
-      const entry = normalizeInstalledContent({ id: `bald-resource-pack:${packName}`, name: packName, type: 'resourcepack', enabled: true, source: 'bald-launcher' });
+      const entry = normalizeInstalledContent({ id: `bald-resource-pack:${packName}`, name: packName, type: 'resourcepack',       enabled: previousBundleEntries.find(entry => getPreviousBundlePath(entry).toLowerCase() === String(item.relative || '').replace(/\\/g, '/').toLowerCase())?.enabled !== false, source: 'bald-launcher' });
       if (profile && !profile.mods.some(item => item.id === entry.id)) {
         profile.mods.push(entry);
         scheduleStateWrite();
@@ -12297,6 +13445,7 @@ ipcMain.handle('launcher:update-content', async (_event, payload = {}) => {
     const entry = collection.find(item => String(item.id) === String(payload.id)
       || (payload.fileName && path.basename(String(item.fileName || '')) === path.basename(String(payload.fileName))));
     if (!entry) throw new Error('Installed content was not found in this profile or server.');
+    if (entry.modpack) throw new Error('This item is managed by its linked modpack. Update the pack from its capsule or unlink it first.');
     const source = entry.source || payload.source;
     if (!['modrinth', 'curseforge'].includes(source)) throw new Error('This local file has no verified provider project to update.');
     const type = String(entry.type || payload.type || 'mod');
@@ -13898,6 +15047,14 @@ let managedShutdownPending = false;
 app.on('before-quit', event => {
   launcherStateStore.clearWriteTimer();
   if (writeStatePending) flushStateWrite();
+  for (const preview of pendingModpackUpdatePreviews.values()) {
+    try {
+      if (preview.archivePath && fs.existsSync(preview.archivePath)) fs.rmSync(preview.archivePath, { force: true });
+    } catch (error) {
+      console.warn('[Modpack] Could not clean up an update preview archive.', error);
+    }
+  }
+  pendingModpackUpdatePreviews.clear();
   horizonPrewarmShutdownRequested = true;
   if (quittingAfterManagedShutdown) return;
   const playitState = playitManager.state();
@@ -13917,21 +15074,33 @@ app.on('before-quit', event => {
   if (managedShutdownPending) return;
   managedShutdownPending = true;
   void (async () => {
+    const stopTasks = [];
     if (shouldStopPlayit) {
-      try {
-        const result = await playitManager.stop();
-        if (!result.ok) {
-          emitStatus(`Playit did not stop cleanly; the launcher is closing anyway. ${result.error || ''}`.trim());
-          console.warn('[Shutdown] Playit did not stop cleanly; continuing launcher shutdown:', result.error || 'unknown error');
+      stopTasks.push((async () => {
+        try {
+          const result = await playitManager.stop();
+          if (!result.ok) {
+            emitStatus(`Playit did not stop cleanly; the launcher is closing anyway. ${result.error || ''}`.trim());
+            console.warn('[Shutdown] Playit did not stop cleanly; continuing launcher shutdown:', result.error || 'unknown error');
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          emitStatus(`Unable to stop Playit cleanly; the launcher is closing anyway. ${message}`);
+          console.warn('[Shutdown] Unable to stop Playit cleanly; continuing launcher shutdown:', message);
         }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        emitStatus(`Unable to stop Playit cleanly; the launcher is closing anyway. ${message}`);
-        console.warn('[Shutdown] Unable to stop Playit cleanly; continuing launcher shutdown:', message);
-      }
+      })());
     }
-    if (shouldStopHorizonPrewarm) await stopHorizonPrewarmedProcesses();
-    if (shouldStopJavaPrewarm) await stopJavaPrewarmedProfiles();
+    if (shouldStopHorizonPrewarm) {
+      stopTasks.push(stopHorizonPrewarmedProcesses().catch(error => {
+        console.warn('[Shutdown] Could not stop Horizon prewarmed profiles; continuing launcher shutdown:', error);
+      }));
+    }
+    if (shouldStopJavaPrewarm) {
+      stopTasks.push(stopJavaPrewarmedProfiles().catch(error => {
+        console.warn('[Shutdown] Could not stop Java prewarmed profiles; continuing launcher shutdown:', error);
+      }));
+    }
+    await Promise.all(stopTasks);
     managedShutdownPending = false;
     quittingAfterManagedShutdown = true;
     app.quit();

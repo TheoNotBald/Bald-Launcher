@@ -375,6 +375,10 @@ val genDescriptors = tasks.register("genDescriptors") {
             "EYE_HEIGHT" to Triple("net/minecraft/world/entity/Entity", "getEyeHeight", "()F"),
             "ENTITY_BOUNDING_BOX" to Triple("net/minecraft/world/entity/Entity", "getBoundingBox", "()Lnet/minecraft/world/phys/AABB;"),
             "OVERLAY_MESSAGE" to Triple("net/minecraft/client/gui/Gui", "setOverlayMessage", "Component;Z)V"),
+            "CHAT_MESSAGE" to Triple("net/minecraft/client/multiplayer/ClientPacketListener", "sendChat", "(Ljava/lang/String;)V"),
+            "CHAT_COMMAND" to Triple("net/minecraft/client/multiplayer/ClientPacketListener", "sendCommand", "(Ljava/lang/String;)V"),
+            "KEEP_ALIVE" to Triple("net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl", "handleKeepAlive", "ClientboundKeepAlivePacket;)V"),
+            "DELTA_TIMER" to Triple("net/minecraft/client/DeltaTracker\$Timer", "advanceTime", "(JZ)I"),
         )
 
         fun load(file: File): Triple<Map<String, String>, Map<String, String>, Map<String, List<Triple<String, String, String>>>> {

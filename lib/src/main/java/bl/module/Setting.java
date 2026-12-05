@@ -1,6 +1,11 @@
 package bl.module;
 
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 
 public final class Setting {
@@ -11,7 +16,8 @@ public final class Setting {
         DOUBLE,
         ENUM,
         COLOR,
-        KEY
+        KEY,
+        LIST
     }
 
     public final String name;
@@ -29,6 +35,8 @@ public final class Setting {
     private double dmin;
     private double dmax;
     private List<String> options;
+    private String selectionKind = "";
+    private final Set<String> selection = new LinkedHashSet<>();
 
     private Setting(String name, Type type, BooleanSupplier visibility) {
         this.name = name;
@@ -110,6 +118,33 @@ public final class Setting {
         return setting;
     }
 
+    /** A multi-select list of block ids such as {@code minecraft:diamond_ore}. */
+    public static Setting blocks(String name, String... defaults) {
+        return selection(name, "block", defaults);
+    }
+
+    /** A multi-select list of entity type ids such as {@code minecraft:zombie}. */
+    public static Setting entities(String name, String... defaults) {
+        return selection(name, "entity", defaults);
+    }
+
+    public static Setting selection(String name, String kind, String... defaults) {
+        if (kind == null || !(kind.equals("block") || kind.equals("entity"))) {
+            throw new IllegalArgumentException("Unknown selection kind: " + kind);
+        }
+        Setting setting = new Setting(name, Type.LIST, () -> true);
+        setting.selectionKind = kind;
+        if (defaults != null) {
+            for (String defaultValue : defaults) {
+                String normalized = normalizeSelection(defaultValue);
+                if (normalized != null) {
+                    setting.selection.add(normalized);
+                }
+            }
+        }
+        return setting;
+    }
+
     public boolean visible() {
         return visibility.getAsBoolean();
     }
@@ -140,6 +175,72 @@ public final class Setting {
 
     public int getKey() {
         return key;
+    }
+
+    public String selectionKind() {
+        return selectionKind;
+    }
+
+    public List<String> getSelection() {
+        return List.copyOf(selection);
+    }
+
+    /** Cheap guard so per-entity selection checks can be skipped when unused. */
+    public boolean hasSelection() {
+        return !selection.isEmpty();
+    }
+
+    public boolean selectionContains(String id) {
+        String normalized = normalizeSelection(id);
+        return normalized != null && selection.contains(normalized);
+    }
+
+    /** Adds or removes one id and returns true when it is now selected. */
+    public boolean toggleSelection(String id) {
+        String normalized = normalizeSelection(id);
+        if (normalized == null) {
+            return false;
+        }
+        if (!selection.remove(normalized)) {
+            selection.add(normalized);
+            return true;
+        }
+        return false;
+    }
+
+    public void setSelection(Collection<String> ids) {
+        selection.clear();
+        if (ids == null) {
+            return;
+        }
+        for (String id : ids) {
+            String normalized = normalizeSelection(id);
+            if (normalized != null) {
+                selection.add(normalized);
+            }
+        }
+    }
+
+    public void clearSelection() {
+        selection.clear();
+    }
+
+    private static String normalizeSelection(String id) {
+        if (id == null) {
+            return null;
+        }
+        String value = id.trim().toLowerCase(Locale.ROOT);
+        if (value.isEmpty() || value.length() > 120 || value.indexOf(',') >= 0
+                || value.chars().anyMatch(Character::isWhitespace)) {
+            return null;
+        }
+        if (value.indexOf(':') < 0) {
+            value = "minecraft:" + value;
+        }
+        if (value.startsWith(":") || value.endsWith(":")) {
+            return null;
+        }
+        return value;
     }
 
     public int getMin() {
@@ -203,6 +304,7 @@ public final class Setting {
             case ENUM -> choice;
             case COLOR -> String.format("#%06X", color & 0xFFFFFF);
             case KEY -> key == 0 ? "-" : String.valueOf(key);
+            case LIST -> selection.size() + " selected";
         };
     }
 }

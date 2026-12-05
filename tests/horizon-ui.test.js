@@ -58,7 +58,8 @@ test('Horizon and Java reuse the shared profile list and profile detail structur
   assert.match(html, /class="add-content-btn" type="button" onclick="openBrowseModal\(\)"/);
   assert.match(html, /id="horizonInstalledContentSearch"/);
   assert.match(html, /id="horizonInstalledContentList"/);
-  assert.match(html, /id="horizonBrowseWorldRow"/);
+  assert.doesNotMatch(html, /id="horizonBrowseWorldRow"|id="horizonBrowseWorld"/);
+  assert.match(html, /id="horizonWorldPickerModal"/);
   assert.match(html, /if \(horizonModeActive\) \{\s*await runHorizonBrowseSearch\(\);/);
 });
 
@@ -386,15 +387,16 @@ test('prewarm CPU is capped until Play and fresh Minecraft launches are foregrou
   assert.match(main, /blurLauncherWindowForGame\(\)/);
 });
 
-test('closing the launcher requests app shutdown before the window is destroyed', () => {
+test('closing the launcher hides the window immediately while managed processes shut down', () => {
   const start = main.indexOf("ipcMain.handle('launcher:window-control'");
   const end = main.indexOf("ipcMain.handle('server:playit-status'", start);
   assert.ok(start >= 0 && end > start);
   const handler = main.slice(start, end);
-  assert.match(handler, /if \(action === 'close'\) \{\s*app\.quit\(\);\s*return \{ ok: true \};/);
+  assert.match(handler, /if \(action === 'close'\) \{\s*mainWindow\.hide\(\);\s*app\.quit\(\);\s*return \{ ok: true \};/);
   const shutdown = main.slice(main.indexOf("app.on('before-quit'"), main.indexOf("app.on('window-all-closed'"));
   assert.match(shutdown, /Playit did not stop cleanly; the launcher is closing anyway/);
-  assert.match(shutdown, /if \(shouldStopHorizonPrewarm\) await stopHorizonPrewarmedProcesses\(\);/);
+  assert.match(shutdown, /if \(shouldStopHorizonPrewarm\) \{\s*stopTasks\.push\(stopHorizonPrewarmedProcesses\(\)/);
+  assert.match(shutdown, /await Promise\.all\(stopTasks\);/);
   assert.match(shutdown, /quittingAfterManagedShutdown = true;\s*app\.quit\(\);/);
   assert.match(shutdown, /catch \(error\) \{[\s\S]*?Unable to stop Playit cleanly/);
 });
@@ -465,7 +467,7 @@ test('Horizon catalog results map Modrinth project fields and expose the project
   assert.match(elements.browseStatus.textContent, /1 Horizon-compatible result/);
 });
 
-test('switching Horizon Add Content to data packs loads worlds before searching', async () => {
+test('switching Horizon Add Content to data packs searches without a world selector', async () => {
   const calls = [];
   const context = {
     horizonModeActive: true,
@@ -474,7 +476,6 @@ test('switching Horizon Add Content to data packs loads worlds before searching'
     browsePage: 3,
     browseTotalPages: 4,
     renderBrowseChips() { calls.push('chips'); },
-    async loadHorizonBrowseWorlds() { calls.push('worlds-start'); await Promise.resolve(); calls.push('worlds-ready'); },
     async runBrowseSearch() { calls.push('search'); },
   };
   const handler = extractFunction('function setBrowseType(t){', '\nfunction browsePageButtons(){');
@@ -484,7 +485,7 @@ test('switching Horizon Add Content to data packs loads worlds before searching'
   assert.equal(context.browseTypeFilter, 'datapack');
   assert.equal(context.browsePage, 1);
   assert.equal(context.browseTotalPages, 1);
-  assert.deepEqual(calls, ['chips', 'worlds-start', 'worlds-ready', 'search']);
+  assert.deepEqual(calls, ['chips', 'search']);
 });
 
 test('Horizon Add Content dispatches the selected category and world through Horizon IPC', async () => {
@@ -494,7 +495,7 @@ test('Horizon Add Content dispatches the selected category and world through Hor
     browseContentByKey: {},
     horizonModeActive: true,
     browseSource: 'modrinth',
-    document: { getElementById: id => id === 'browseStatus' ? status : id === 'horizonBrowseWorld' ? { value: 'My World' } : null },
+    document: { getElementById: id => id === 'browseStatus' ? status : null },
     selectedHorizonInstanceId: () => 'alpha',
     launcherBridge: {
       async installHorizonMod(payload) { calls.push(payload); return { ok: true }; },
@@ -503,8 +504,8 @@ test('Horizon Add Content dispatches the selected category and world through Hor
     async runHorizonBrowseSearch() { calls.push('search'); },
     async refreshHorizonInstalledContent() { calls.push('content'); },
   };
-  const handler = extractFunction('async function installFromBrowse(id, name, type, iconUrl, source = browseSource){', '\nasync function offerRequiredContentDependencies(');
-  await vm.runInNewContext(`${handler}\ninstallFromBrowse('pack-id', 'Pack', 'datapack', '', 'modrinth')`, context);
+  const handler = extractFunction('async function installFromBrowse(id, name, type, iconUrl, source = browseSource, targetWorld = \'\', targetInstanceId = \'\'){', '\nasync function offerRequiredContentDependencies(');
+  await vm.runInNewContext(`${handler}\ninstallFromBrowse('pack-id', 'Pack', 'datapack', '', 'modrinth', 'My World', 'alpha')`, context);
 
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
     { instanceId: 'alpha', projectId: 'pack-id', source: 'modrinth', kind: 'datapack', world: 'My World' },
@@ -621,6 +622,40 @@ test('profile log tabs show only the active mode logs', () => {
   assert.equal(elements.get('javaProfileLogs').style.display, 'none');
   assert.equal(elements.get('horizonProfileLogs').hidden, false);
   assert.equal(elements.get('horizonProfileLogs').style.display, 'flex');
+});
+
+test('profile detail overflow button uses the supported vertical-dots glyph', () => {
+  assert.match(html, /aria-label="More profile actions"><i class="ti ti-dots-vertical" aria-hidden="true"><\/i><\/button>/);
+  assert.match(html, /\.ti-dots-vertical::before\{content:"⋮";\}/);
+});
+
+test('resource-pack sidebar icon is monochrome line art at the standard size', () => {
+  const icon = html.match(/<button class="sidebar-nav-item" id="nav-resource-packs"[\s\S]*?<svg class="sidebar-icon" viewBox="0 0 24 24"[\s\S]*?<\/svg>/)?.[0];
+  assert.ok(icon, 'resource-pack icon should use the standard sidebar SVG viewBox');
+  assert.doesNotMatch(icon, /\bfill\s*=|#[0-9a-f]{3,8}\b|rgb\(/i);
+  assert.match(html, /\.sidebar-icon\{[^}]*stroke:currentColor/);
+  assert.doesNotMatch(html, /\.sidebar-icon-resource\{/);
+});
+
+test('sidebar sync, apparel, and resource icons match their requested silhouettes', () => {
+  const syncIcon = html.match(/<button class="sidebar-nav-item" id="nav-synchronizations"[\s\S]*?<svg[\s\S]*?<\/svg>/)?.[0] || '';
+  assert.ok(syncIcon.includes('M7.8 4.6A8.5 8.5 0 0 1 20.4 13.5'), 'the first arrow follows a smooth circular arc');
+  assert.ok(syncIcon.includes('m19.8 16.8 2.7-2.9-4.3-.8Z'), 'the first shaft meets the center of a symmetrical triangular head');
+  assert.ok(syncIcon.includes('M16.2 19.4A8.5 8.5 0 0 1 3.6 10.5'), 'the second arrow follows the opposing circular arc');
+  assert.ok(syncIcon.includes('m4.2 7.2-2.7 2.9 4.3.8Z'), 'the second arrowhead is symmetric and leaves space before the other tail');
+
+  const apparelIcon = html.match(/<button class="sidebar-nav-item" id="nav-capes"[\s\S]*?<svg[\s\S]*?<\/svg>/)?.[0] || '';
+  assert.equal((apparelIcon.match(/<path\b/g) || []).length, 3, 'the shirt, hanger hook, and hanger shoulders/collar are separate strokes');
+  assert.ok(apparelIcon.includes('M12 4.8V4c1.1-.5 1.7-1.1 1.7-1.8'), 'the hanger hook curves above the neckline');
+  assert.ok(apparelIcon.includes('M12 4.8 9.1 7.4c.4 1.4 1.6 2.3 2.9 2.4'), 'the hanger arms meet at the shoulders and curve into the neckline');
+  assert.ok(apparelIcon.includes('M9.1 7.4H7l-5 5.3'), 'the shirt has the reference sleeve and shoulder outline');
+  assert.ok(apparelIcon.includes('v7h11v-7'), 'the shirt body remains visible below the hanger');
+
+  const resourceIcon = html.match(/<button class="sidebar-nav-item" id="nav-resource-packs"[\s\S]*?<svg[\s\S]*?<\/svg>/)?.[0] || '';
+  assert.ok(resourceIcon.includes('<rect x="2.5" y="6" width="11" height="11" rx="1.2"/>'), 'the icon has a square texture tile');
+  assert.ok(resourceIcon.includes('M6.2 6v11M9.8 6v11M2.5 9.7h11M2.5 13.3h11'), 'the tile uses a readable pixel grid');
+  assert.ok(resourceIcon.includes('m20.5 4.2 2.4 1.4-5.8 11.2-3.1 3.1'), 'the pencil has a distinct pointed body');
+  assert.ok(resourceIcon.includes('m19.5 6.2 2.4 1.4'), 'the pencil has a separate band near its eraser');
 });
 
 test('profile export UI supports real format selection and folder selection', () => {

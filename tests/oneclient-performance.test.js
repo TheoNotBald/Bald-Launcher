@@ -83,7 +83,7 @@ test('OneClient control requests an isolated compatible Fabric profile based on 
 
 test('profile normalization preserves OneClient settings that disable Bald overlays and vanilla presets', () => {
   const profileStart = main.indexOf('function normalizeProfile(profile) {');
-  const profileEnd = main.indexOf('\nfunction normalizeInstalledContent', profileStart);
+  const profileEnd = main.indexOf('\nfunction unlinkModpackFromProfile', profileStart);
   const settingsStart = main.indexOf('function normalizeSettings(settings) {');
   const settingsEnd = main.indexOf('\nfunction normalizeTheme', settingsStart);
   assert.ok(profileStart >= 0 && profileEnd > profileStart && settingsStart >= 0 && settingsEnd > settingsStart);
@@ -93,7 +93,6 @@ test('profile normalization preserves OneClient settings that disable Bald overl
     DEFAULT_STATE: { settings: { memoryMax: 6 } },
     getRendererOptions: () => [{ id: 'sodium' }, { id: 'vanilla' }],
     normalizeLoaderVersion: value => String(value || ''),
-    normalizeInstalledContent: value => value,
     normalizeBaldMenuSettings: settings => ({
       minecraftClientModEnabled: settings?.minecraftClientModEnabled !== false,
       minecraftMenuEnabled: settings?.minecraftMenuEnabled !== false,

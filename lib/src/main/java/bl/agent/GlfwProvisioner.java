@@ -1,5 +1,7 @@
 package bl.agent;
 
+import bl.AgentLog;
+
 import java.io.File;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -31,7 +33,7 @@ public final class GlfwProvisioner {
         }
         try (InputStream source = GlfwProvisioner.class.getResourceAsStream(RESOURCE)) {
             if (source == null) {
-                System.out.println("[Bald Agent] This build has no bundled GLFW native");
+                AgentLog.info("[Bald Agent] This build has no bundled GLFW native");
                 return;
             }
             Path directory = Paths.get(System.getProperty("java.io.tmpdir"), "bald-glfw-3.4");
@@ -46,9 +48,9 @@ public final class GlfwProvisioner {
             System.setProperty(PROPERTY, existing == null || existing.isEmpty()
                     ? path
                     : path + File.pathSeparator + existing);
-            System.out.println("[Bald Agent] Bundled GLFW 3.4 native staged at " + path);
+            AgentLog.info("[Bald Agent] Bundled GLFW 3.4 native staged at " + path);
         } catch (Throwable t) {
-            System.err.println("[Bald Agent] Could not stage the bundled GLFW native: " + t);
+            AgentLog.error("[Bald Agent] Could not stage the bundled GLFW native: " + t);
         }
     }
 }

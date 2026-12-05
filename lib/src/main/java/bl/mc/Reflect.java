@@ -4,6 +4,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
@@ -23,12 +24,16 @@ public final class Reflect {
     private record TypedFieldKey(Class<?> owner, String typeName) {
     }
 
+    private record ExactMethodKey(Class<?> owner, String name, List<Class<?>> parameters) {
+    }
+
     private static final class NullArgument {
     }
 
     private static final ConcurrentHashMap<MethodKey, Optional<Method>> methods = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<FieldKey, Optional<Field>> fields = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<TypedFieldKey, Optional<Field>> typedFields = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<ExactMethodKey, Optional<Method>> exactMethods = new ConcurrentHashMap<>();
 
     private static Object cachedMinecraft;
     private static volatile Method setYaw;
@@ -151,6 +156,73 @@ public final class Reflect {
             }
         }
         return null;
+    }
+
+    /**
+     * Resolves an instance method by exact parameter types so tight loops can
+     * cache the reflection handle instead of paying for a name lookup per call.
+     * Returns null when the running game does not declare it.
+     */
+    /**
+     * Finds an instance method by exact return type and parameter types. Used
+     * where the generated table has no row at all (chunk section accessors),
+     * so the lookup does not depend on a name this version does not use.
+     */
+    public static Method methodByReturn(Object target, Class<?> returnType, Class<?>... parameters) {
+        if (target == null || returnType == null) {
+            return null;
+        }
+        for (Class<?> current : typeHierarchy(target.getClass())) {
+            for (Method method : current.getDeclaredMethods()) {
+                if (Modifier.isStatic(method.getModifiers()) || method.isSynthetic()
+                        || method.isBridge()
+                        || !returnType.isAssignableFrom(method.getReturnType())
+                        || !Arrays.equals(method.getParameterTypes(), parameters)) {
+                    continue;
+                }
+                method.setAccessible(true);
+                return method;
+            }
+        }
+        return null;
+    }
+
+    public static Method method(Object target, String name, Class<?>... parameters) {
+        if (target == null || name == null) {
+            return null;
+        }
+        if (target == null || name == null) {
+            return null;
+        }
+        Class<?> type = target instanceof Class<?> klass ? klass : target.getClass();
+        ExactMethodKey key = new ExactMethodKey(type, name, List.of(parameters));
+        return exactMethods.computeIfAbsent(key,
+                ignored -> findExactMethod(type, name, parameters)).orElse(null);
+    }
+
+    private static Optional<Method> findExactMethod(Class<?> type, String name, Class<?>[] parameters) {
+        for (Class<?> current : typeHierarchy(type)) {
+            for (String candidate : RuntimeMappings.memberNames(current.getName(), name, false)) {
+                try {
+                    Method method = current.getDeclaredMethod(candidate, parameters);
+                    if (!Modifier.isStatic(method.getModifiers())) {
+                        method.setAccessible(true);
+                        return Optional.of(method);
+                    }
+                } catch (NoSuchMethodException ignored) {
+                    // Try the next mapped alias or interface.
+                }
+            }
+        }
+        for (Method method : type.getMethods()) {
+            if (!Modifier.isStatic(method.getModifiers())
+                    && method.getName().equals(name)
+                    && Arrays.equals(method.getParameterTypes(), parameters)) {
+                method.setAccessible(true);
+                return Optional.of(method);
+            }
+        }
+        return Optional.empty();
     }
 
     public static boolean invoke(Object target, String name, Object... args) {

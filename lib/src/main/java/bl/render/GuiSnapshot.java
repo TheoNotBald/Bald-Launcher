@@ -27,6 +27,11 @@ public final class GuiSnapshot {
             float clipX0, float clipY0, float clipX1, float clipY1) implements Primitive {
     }
 
+    /** A 16x16 registry icon; the overlay caches the GL texture by {@code key}. */
+    public record Icon(float x, float y, float size, String key, int[] pixels,
+            float clipX0, float clipY0, float clipX1, float clipY1) implements Primitive {
+    }
+
     public final int width;
     public final int height;
     /** In paint order; later primitives sit on top. */

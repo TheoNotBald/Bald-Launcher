@@ -3,7 +3,11 @@ package bl.agent.hook;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FrameNode;
 import org.objectweb.asm.tree.InsnList;
+import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.JumpInsnNode;
+import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.VarInsnNode;
@@ -46,6 +50,18 @@ public final class KeyboardHook implements ClassHook {
             list.add(new org.objectweb.asm.tree.LdcInsnNode(namespace));
             list.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "bl/Bl", "onKey",
                     "(Ljava/lang/Object;III)V", false));
+            // Right Shift is the one menu key. Consume it here so Meteor,
+            // OneClient and any other key handler never also open their GUI.
+            list.add(new VarInsnNode(Opcodes.ALOAD, eventLocal));
+            list.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, eventClass,
+                    keyMethod[namespace], keyMethod[namespace + 2], false));
+            list.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "bl/Bl", "isMenuKey",
+                    "(I)Z", false));
+            LabelNode notMenu = new LabelNode();
+            list.add(new JumpInsnNode(Opcodes.IFEQ, notMenu));
+            list.add(new InsnNode(Opcodes.RETURN));
+            list.add(notMenu);
+            list.add(new FrameNode(Opcodes.F_SAME, 0, null, 0, null));
             method.instructions.insert(list);
         }
     }

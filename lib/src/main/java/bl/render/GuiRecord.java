@@ -79,6 +79,14 @@ public final class GuiRecord {
                 clipX0, clipY0, clipX1, clipY1));
     }
 
+    public void icon(String key, int[] pixels, float x, float y, float size) {
+        if (!recording || key == null || pixels == null || pixels.length < 256 || size <= 0.0f) {
+            return;
+        }
+        primitives.add(new GuiSnapshot.Icon(x, y, size, key, pixels,
+                clipX0, clipY0, clipX1, clipY1));
+    }
+
     public void pushClip(int x1, int y1, int x2, int y2) {
         if (!recording) {
             return;

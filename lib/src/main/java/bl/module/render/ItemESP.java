@@ -13,7 +13,7 @@ import bl.render.EspScene;
 public final class ItemESP extends Module {
 
     private final Setting color = setting(Setting.color("Color", EspPalette.ITEM));
-    private final Setting maxDistance = setting(Setting.decimal("Max distance", 64.0, 8.0, 128.0));
+    private final Setting maxDistance = setting(Setting.decimal("Max distance", 128.0, 8.0, 512.0));
     private final Setting throughWalls = setting(Setting.bool("Through walls", true));
 
     public ItemESP() {
@@ -36,15 +36,16 @@ public final class ItemESP extends Module {
             return;
         }
         double max = maxDistance.getDouble();
-        for (Object entity : Worlds.entities()) {
+        double maxSquared = max * max;
+        for (Object entity : scene.entities()) {
             if (!Worlds.isItem(entity)) {
                 continue;
             }
-            double distance = Worlds.distance(player, entity);
-            if (distance > max) {
+            double distanceSquared = scene.distanceSquared(entity);
+            if (!(distanceSquared <= maxSquared)) {
                 continue;
             }
-            int shaded = EspPalette.fade(color.getColor(), distance, max, 1.0f);
+            int shaded = EspPalette.fade(color.getColor(), Math.sqrt(distanceSquared), max, 1.0f);
             if (shaded == 0) {
                 continue;
             }
