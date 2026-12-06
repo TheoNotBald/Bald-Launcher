@@ -21,7 +21,9 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 
 import bl.Bl;
+import bl.mc.Reflect;
 import bl.mc.RuntimeMappings;
+import bl.mc.Types;
 import bl.module.Category;
 import bl.module.Module;
 import bl.module.Setting;
@@ -74,6 +76,8 @@ public final class ClickGui {
     private int draggingLeft;
     private int draggingRight;
     private Setting bindingSetting;
+    private Setting textSetting;
+    private String textBuffer = "";
     private Module bindingModule;
     private Setting pickerSetting;
     private String pickerSearch = "";
@@ -86,6 +90,9 @@ public final class ClickGui {
     private long toastUntil;
     private boolean uiFailureReported;
     private boolean recoverRequested;
+    /** The world object and when it appeared; used for a short join grace period. */
+    private Object settledWorld;
+    private long settledAt;
 
     private final double[] columnScroll = new double[CATEGORIES.length + 1];
     private final boolean[] columnCollapsed = new boolean[CATEGORIES.length];
@@ -116,9 +123,20 @@ public final class ClickGui {
                 close();
                 return;
             }
+            if (Bl.get() == null) {
+                Bl.init();
+            }
             initialize(source.getClass().getClassLoader(), runtimeNamespace);
+            if (isWorldLoading()) {
+                // The generated screen inherits the vanilla pause flag. Opening
+                // it between the loading screen and the first world tick stops
+                // the integrated server from finishing the spawn chunks, which
+                // leaves the player in an empty world.
+                Bl.chat("\u00a77Bald Client menu will open when the world finishes loading.");
+                return;
+            }
             parent = currentScreen();
-            if (parent == menu) {
+            if (parent == menu || isTransientScreen(parent)) {
                 parent = null;
             }
             if (menuType == null) {
@@ -142,6 +160,59 @@ public final class ClickGui {
 
     public boolean isOpen() {
         return menu != null && currentScreen() == menu;
+    }
+
+    /**
+     * True while the client is still being handed a world: the splash/loading
+     * overlay, a world-load progress screen, or the connection screen. The
+     * dashboard must not replace those, because a paused load never recovers.
+     */
+    public boolean isWorldLoading() {
+        if (minecraft == null) {
+            return false;
+        }
+        try {
+            if (Reflect.fieldOfType(minecraft, "net/minecraft/client/gui/screens/Overlay") != null) {
+                return true;
+            }
+            if (isTransientScreen(currentScreen())) {
+                return true;
+            }
+            // The first second after a world object appears is the hand-off
+            // where a screen can still land before chunks and the overlay are
+            // ready. Let the game settle instead of pausing a half-loaded world.
+            Object world = Reflect.world();
+            if (world != null) {
+                long now = System.nanoTime();
+                if (world != settledWorld) {
+                    settledWorld = world;
+                    settledAt = now;
+                }
+                if (now - settledAt < 1_000_000_000L) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (Throwable error) {
+            return false;
+        }
+    }
+
+    private static boolean isTransientScreen(Object screen) {
+        if (screen == null) {
+            return false;
+        }
+        // The live game runs obfuscated, so the class-name check alone misses
+        // every loading screen; the mapped type says what it really is.
+        if (Types.matches(screen.getClass(), "net/minecraft/client/gui/screens/LevelLoadingScreen")
+                || Types.matches(screen.getClass(), "net/minecraft/client/gui/screens/ProgressScreen")
+                || Types.matches(screen.getClass(), "net/minecraft/client/gui/screens/ConnectScreen")) {
+            return true;
+        }
+        String name = screen.getClass().getName().toLowerCase(Locale.ROOT);
+        return name.contains("loading") || name.contains("receivinglevel")
+                || name.contains("downloadingterrain") || name.contains("progressscreen")
+                || name.contains("connectscreen");
     }
 
     /**
@@ -280,6 +351,9 @@ public final class ClickGui {
             if (button != 0 && button != 1) {
                 return;
             }
+            // A click anywhere else confirms the text being edited; the row
+            // action below may start editing another setting straight away.
+            commitText();
             if (pickerSetting != null) {
                 pickerSearchFocused = false;
             }
@@ -344,6 +418,9 @@ public final class ClickGui {
                     return true;
                 }
                 return false;
+            }
+            if (textSetting != null) {
+                return handleTextKey(key);
             }
             if (pickerSetting != null) {
                 return handlePickerKey(key);
@@ -892,6 +969,20 @@ public final class ClickGui {
                             searchFocused = false;
                         });
             }
+            case TEXT -> {
+                boolean active = textSetting == setting;
+                ui.text(graphics, ui.fit(setting.name, Math.max(4, width - 64)), labelX,
+                        labelY, Theme.TEXT_SOFT);
+                String value = active ? textBuffer : setting.getText();
+                ui.textRight(graphics, ui.fit(value.isEmpty() ? "click to edit" : value,
+                        Math.max(4, width - 90)), right, labelY,
+                        value.isEmpty() ? Theme.TEXT_DIM : Theme.TEXT);
+                if (active) {
+                    ui.fill(graphics, x, y, x + 2, y + height - 3, Theme.ACCENT_LIGHT);
+                }
+                addClippedHit(x, y, x + width, y + height - 3, 0,
+                        () -> beginText(setting), clipTop, clipBottom);
+            }
         }
     }
 
@@ -960,7 +1051,8 @@ public final class ClickGui {
                 Theme.HEADER_TOP, Theme.HEADER_BOTTOM);
         ui.fill(graphics, panelX, panelY + headerHeight - 1, panelX + panelWidth,
                 panelY + headerHeight, Theme.withAlpha(0xFF000000, 80));
-        String kind = "block".equals(setting.selectionKind()) ? "BLOCKS" : "ENTITIES";
+        String kind = "block".equals(setting.selectionKind()) ? "BLOCKS"
+                : "item".equals(setting.selectionKind()) ? "ITEMS" : "ENTITIES";
         ui.text(graphics, ui.fit(setting.name + "  |  " + kind, panelWidth - 50),
                 panelX + 10, panelY + 8, Theme.TEXT);
         // Register the swallow hit first so the close button and rows added
@@ -1156,7 +1248,7 @@ public final class ClickGui {
         return switch (setting.type) {
             case BOOL -> 25;
             case INT, DOUBLE -> 35;
-            case ENUM, KEY, LIST -> 27;
+            case ENUM, KEY, TEXT, LIST -> 27;
             case COLOR -> 42;
         };
     }
@@ -1176,6 +1268,7 @@ public final class ClickGui {
     }
 
     private void closeDetails() {
+        commitText();
         detailsModule = null;
         detailsScroll = 0.0;
         draggingSetting = null;
@@ -1262,6 +1355,8 @@ public final class ClickGui {
         draggingSetting = null;
         bindingModule = null;
         bindingSetting = null;
+        textSetting = null;
+        textBuffer = "";
         toast = "";
         toastUntil = 0L;
         pickerSetting = null;
@@ -1294,6 +1389,77 @@ public final class ClickGui {
         bindingSetting = null;
         Bl.saveConfiguration();
         toast("Keybind updated");
+    }
+
+    private void beginText(Setting setting) {
+        if (setting == null || setting.type != Setting.Type.TEXT) {
+            return;
+        }
+        commitText();
+        textSetting = setting;
+        textBuffer = setting.getText();
+        searchFocused = false;
+        pickerSetting = null;
+        bindingModule = null;
+        bindingSetting = null;
+    }
+
+    private boolean handleTextKey(int key) {
+        if (key == 256 || key == 257 || key == 335) {
+            commitText();
+            return true;
+        }
+        if (key == 259) {
+            if (!textBuffer.isEmpty()) {
+                textBuffer = textBuffer.substring(0, textBuffer.length() - 1);
+            }
+            return true;
+        }
+        char character = textCharacter(key);
+        if (character != 0 && textBuffer.length() < textSetting.getTextLimit()) {
+            textBuffer += character;
+        }
+        return true;
+    }
+
+    private void commitText() {
+        Setting setting = textSetting;
+        if (setting == null) {
+            return;
+        }
+        textSetting = null;
+        setting.setText(textBuffer);
+        textBuffer = "";
+        Bl.saveConfiguration();
+        toast("Saved " + setting.name);
+    }
+
+    /** Lower-case typing, so chat answers and macro commands come out as typed. */
+    private char textCharacter(int key) {
+        if (key >= 65 && key <= 90) {
+            return (char) ('a' + key - 65);
+        }
+        if (key >= 48 && key <= 57) {
+            return (char) key;
+        }
+        if (key >= 320 && key <= 329) {
+            return (char) ('0' + key - 320);
+        }
+        return switch (key) {
+            case 32 -> ' ';
+            case 39 -> '\'';
+            case 44 -> ',';
+            case 45, 333 -> '-';
+            case 46, 330 -> '.';
+            case 47, 331 -> '/';
+            case 59 -> ';';
+            case 61 -> '=';
+            case 91 -> '[';
+            case 92 -> '\\';
+            case 93 -> ']';
+            case 96 -> '`';
+            default -> 0;
+        };
     }
 
     private boolean handleSearchKey(int key) {
@@ -1565,6 +1731,12 @@ public final class ClickGui {
                 method -> method.getReturnType() == boolean.class && method.getParameterCount() == 1
                         && !method.getParameterTypes()[0].isPrimitive());
         Method closeMethod = findClose(screenType);
+        // The dashboard is a client overlay, not a pause menu. Without this the
+        // integrated server pauses whenever the menu is open in singleplayer.
+        Method pauseMethod = findOptionalScreenMethod(screenType, "shouldPause",
+                method -> method.getReturnType() == boolean.class && method.getParameterCount() == 0
+                        && !Modifier.isStatic(method.getModifiers())
+                        && !Modifier.isFinal(method.getModifiers()));
         mouseXMethod = findAccessor(eventType, "x", double.class);
         mouseYMethod = findAccessor(eventType, "y", double.class);
         mouseButtonMethod = findAccessor(eventType, "button", int.class);
@@ -1598,6 +1770,7 @@ public final class ClickGui {
         addConstructor(writer, menuInternal, screenInternal, componentDescriptor, literal);
         addRender(writer, screenInternal, renderMethod);
         addBlurOverride(writer, blurMethod);
+        addPauseOverride(writer, pauseMethod);
         addMouseClicked(writer, mouseClicked);
         addMouseDragged(writer, mouseDragged);
         addMouseReleased(writer, mouseReleased);
@@ -1674,6 +1847,19 @@ public final class ClickGui {
                 Type.getMethodDescriptor(blur), null, null);
         method.visitCode();
         method.visitInsn(Opcodes.RETURN);
+        method.visitMaxs(0, 0);
+        method.visitEnd();
+    }
+
+    /** Keeps the dashboard from pausing singleplayer while it is open. */
+    private static void addPauseOverride(ClassWriter writer, Method pause) {
+        if (pause == null) {
+            return;
+        }
+        var method = writer.visitMethod(Opcodes.ACC_PUBLIC, pause.getName(), "()Z", null, null);
+        method.visitCode();
+        method.visitInsn(Opcodes.ICONST_0);
+        method.visitInsn(Opcodes.IRETURN);
         method.visitMaxs(0, 0);
         method.visitEnd();
     }

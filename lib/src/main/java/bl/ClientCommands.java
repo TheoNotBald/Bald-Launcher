@@ -1,12 +1,15 @@
 package bl;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
+import java.util.TreeSet;
 
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
@@ -14,6 +17,7 @@ import com.mojang.brigadier.tree.RootCommandNode;
 
 import bl.mc.Packets;
 import bl.mc.Reflect;
+import bl.mc.Types;
 import bl.mc.Worlds;
 import bl.module.Module;
 import bl.util.KeyNames;
@@ -27,6 +31,31 @@ public final class ClientCommands {
 
     private static final Map<String, String> ANTICHEATS = new LinkedHashMap<>();
     private static final Map<String, String> PLUGINS = new LinkedHashMap<>();
+
+    /**
+     * What the server already sent on this connection. LiquidBounce's
+     * ServerObserver uses these three traces to fingerprint an anticheat even
+     * when it has no plugin name, command or tab-list entry.
+     */
+    private static final List<Integer> transactions = new ArrayList<>();
+    private static final List<Long> keepAlives = new ArrayList<>();
+    private static final Set<String> payloadChannels = new TreeSet<>();
+    private static final int TRANSACTION_SAMPLE = 5;
+    private static final int KEEP_ALIVE_SAMPLE = 5;
+    private static final Random RANDOM = new Random();
+
+    private static boolean probing;
+    private static int probeTicks;
+    private static int probeStage;
+    private static Object probeListener;
+    private static final Map<Integer, String> suggestionRequests = new LinkedHashMap<>();
+    private static boolean suggestionHasNames;
+    private static boolean chatAnswered;
+    private static boolean probeReported;
+    private static final Set<String> probePlugins = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+    private static final Set<String> probeKnownPlugins = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+    private static final List<String> probeKnownAnticheats = new ArrayList<>();
+    private static final Set<String> probeSeenChat = new LinkedHashSet<>();
     private static final Set<String> VANILLA = Set.of(
             "advancement", "attribute", "ban", "ban-ip", "banlist", "bossbar", "clear", "clone",
             "damage", "data", "datapack", "debug", "defaultgamemode", "deop", "dialog", "difficulty",
@@ -586,6 +615,7 @@ public final class ClientCommands {
         List<String> anticheats = detect(ANTICHEATS, words, names, spaces);
         List<String> plugins = detect(PLUGINS, words, names, spaces);
         String software = softwareOf(brand);
+        startProbe(listener, plugins, anticheats);
 
         Bl.chat("\u00a78\u00a7m--------------------------------");
         Bl.chat("\u00a7bBald Client \u00a77server scan");
@@ -593,23 +623,509 @@ public final class ClientCommands {
         if (words.contains("velocity") || spaces.contains("velocity")) {
             Bl.chat("\u00a7cVelocity proxy \u00a77- the backend can hide its plugins.");
         }
-        if (anticheats.isEmpty()) {
-            Bl.chat("\u00a7cAnticheats: \u00a77none exposed to the client.");
+        List<String> guesses = guessAnticheats(collectPlugins());
+        if (!guesses.isEmpty()) {
+            Bl.chat("\u00a7cAnticheat: \u00a7f" + String.join(", ", guesses));
+        } else if (!anticheats.isEmpty()) {
+            Bl.chat("\u00a7cAnticheat (plugin name): \u00a7f" + String.join(", ", anticheats));
         } else {
-            Bl.chat("\u00a7cAnticheats: \u00a7f" + String.join(", ", anticheats));
+            Bl.chat("\u00a7cAnticheat: \u00a77not exposed yet");
         }
-        if (plugins.isEmpty()) {
-            Bl.chat("\u00a7aPlugins: \u00a77none exposed to the client.");
+        Set<String> known = collectPlugins();
+        if (known.isEmpty()) {
+            Bl.chat("\u00a7aPlugins: \u00a77none exposed yet, probing");
         } else {
-            Bl.chat("\u00a7aPlugins: \u00a7f" + String.join(", ", plugins));
+            Bl.chat("\u00a7aPlugins (" + known.size() + "): \u00a7f" + String.join(", ", known));
         }
         List<String> other = otherCommands(names);
         if (!other.isEmpty()) {
             Bl.chat("\u00a77Other plugin commands: \u00a7f" + String.join(", ", other));
         }
-        Bl.chat("\u00a77Only commands, chat and tab text can reveal a plugin;"
-                + " libraries like Vault never show up.");
+        Bl.chat("\u00a77Probing \u00a7f/version\u00a77 tab-complete, \u00a7f/plugins\u00a77 and"
+                + " ping keep-alive/channel fingerprints...");
         Bl.chat("\u00a78\u00a7m--------------------------------");
+    }
+
+    /**
+     * Starts the active part of the scan. The server already sent the ping and
+     * keep-alive ids for this connection, so only the plugin list needs a
+     * request. LiquidBounce and Meteor both use Bukkit's {@code /version}
+     * suggestions because a server cannot hide a tab completion it answers.
+     */
+    private static void startProbe(Object listener, List<String> knownPlugins,
+            List<String> knownAnticheats) {
+        probing = true;
+        probeTicks = 0;
+        probeStage = 0;
+        probeListener = listener;
+        suggestionRequests.clear();
+        suggestionHasNames = false;
+        chatAnswered = false;
+        probeReported = false;
+        probePlugins.clear();
+        probeKnownPlugins.clear();
+        probeKnownPlugins.addAll(knownPlugins);
+        probeKnownAnticheats.clear();
+        probeKnownAnticheats.addAll(knownAnticheats);
+
+        List<String> existing = recentChatLines();
+        probeSeenChat.clear();
+        probeSeenChat.addAll(existing);
+        for (String line : existing) {
+            List<String> parsed = pluginsFromLine(line);
+            if (parsed != null) {
+                parsed.forEach(ClientCommands::addProbePlugin);
+                chatAnswered = true;
+            }
+        }
+
+        sendSuggestion("/version ");
+        if (!chatAnswered) {
+            sendCommand("plugins");
+        }
+    }
+
+    /** Called once per client tick from {@link Bl#tick()}. */
+    public static void tickServerProbe() {
+        if (!probing) {
+            return;
+        }
+        probeTicks++;
+        for (String line : recentChatLines()) {
+            if (!probeSeenChat.add(line)) {
+                continue;
+            }
+            List<String> parsed = pluginsFromLine(line);
+            if (parsed != null) {
+                parsed.forEach(ClientCommands::addProbePlugin);
+                chatAnswered = true;
+            }
+        }
+        // Paper may answer /version with nothing; Bukkit's namespaced form
+        // still lists plugins, and the bare / request exposes namespaced
+        // plugin commands even when both are blocked.
+        if (probeStage == 0 && probeTicks >= 20 && !suggestionHasNames) {
+            probeStage = 1;
+            sendSuggestion("/bukkit:version ");
+        }
+        if (probeStage == 1 && probeTicks >= 40 && !suggestionHasNames) {
+            probeStage = 2;
+            sendSuggestion("/");
+        }
+        // /plugins may be blocked while /bukkit:plugins is not.
+        if (probeStage <= 2 && probeTicks >= 55 && !chatAnswered) {
+            probeStage = 3;
+            sendCommand("bukkit:plugins");
+        }
+        if (probeTicks >= 100 || (suggestionHasNames && chatAnswered)) {
+            finishProbe();
+        }
+    }
+
+    private static void finishProbe() {
+        if (probeReported) {
+            return;
+        }
+        probeReported = true;
+        probing = false;
+        Set<String> known = collectPlugins();
+        List<String> guesses = guessAnticheats(known);
+        Bl.chat("\u00a78\u00a7m--------------------------------");
+        Bl.chat("\u00a7bBald Client \u00a77probe result");
+        Bl.chat("\u00a77Methods: \u00a7f" + (suggestionHasNames ? "tab-complete" : "no tab answer")
+                + (chatAnswered ? " + plugins command" : ""));
+        Bl.chat("\u00a7cAnticheat: \u00a7f" + (guesses.isEmpty()
+                ? "none fingerprinted" : String.join(", ", guesses)));
+        if (known.isEmpty()) {
+            Bl.chat("\u00a7aPlugins: \u00a77none exposed");
+        } else {
+            Bl.chat("\u00a7aPlugins (" + known.size() + "): \u00a7f" + colorPlugins(known));
+        }
+        String evidence = fingerprintEvidence();
+        if (!evidence.isEmpty()) {
+            Bl.chat("\u00a77Fingerprint: \u00a7f" + evidence);
+        }
+        Bl.chat("\u00a77Only what the server revealed can be detected; a hidden plugin stays hidden.");
+        Bl.chat("\u00a78\u00a7m--------------------------------");
+    }
+
+    private static Set<String> collectPlugins() {
+        Set<String> known = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        known.addAll(probePlugins);
+        known.addAll(probeKnownPlugins);
+        return known;
+    }
+
+    private static void sendSuggestion(String input) {
+        int id = 1 + RANDOM.nextInt(30_000);
+        if (Packets.send(Packets.commandSuggestion(id, input))) {
+            suggestionRequests.put(id, input);
+            AgentLog.info("[Bald Agent] Server probe: requested suggestions for " + input);
+        }
+    }
+
+    private static void sendCommand(String command) {
+        Object listener = probeListener;
+        if (listener == null) {
+            Object minecraft = Reflect.instance();
+            listener = minecraft == null ? null : Reflect.call(minecraft, "getNetworkHandler");
+            probeListener = listener;
+        }
+        if (listener == null) {
+            return;
+        }
+        if (!Reflect.invoke(listener, "sendCommand", command)) {
+            Reflect.invoke(listener, "sendChatCommand", command);
+        }
+        AgentLog.info("[Bald Agent] Server probe: sent /" + command);
+    }
+
+    private static void addProbePlugin(String raw) {
+        if (raw == null) {
+            return;
+        }
+        String name = raw.trim();
+        if (name.startsWith("/")) {
+            name = name.substring(1).trim();
+        }
+        if (name.length() < 2 || name.length() > 48) {
+            return;
+        }
+        if (!name.matches("[A-Za-z0-9_.+\\- ]+")) {
+            return;
+        }
+        probePlugins.add(name);
+    }
+
+    /** Bukkit prints {@code Plugins (3): A, B, C}; keep the names and drop the count. */
+    private static List<String> pluginsFromLine(String line) {
+        if (line == null) {
+            return null;
+        }
+        String lower = line.toLowerCase(Locale.ROOT);
+        int marker = lower.indexOf("plugins (");
+        if (marker < 0) {
+            marker = lower.indexOf("plugins:");
+        }
+        if (marker < 0) {
+            return null;
+        }
+        int close = line.indexOf(')', marker);
+        int colon = line.indexOf(':', close >= 0 ? close : marker);
+        if (colon < 0) {
+            return null;
+        }
+        String body = line.substring(colon + 1).trim();
+        if (body.isEmpty()) {
+            return null;
+        }
+        List<String> names = new ArrayList<>();
+        for (String part : body.split("\\s*,\\s*")) {
+            String name = part.trim();
+            // Drop trailing notes such as "(disabled)" or a colour reset.
+            name = name.replaceAll("\\s*\\([^)]*\\)\\s*$", "").trim();
+            name = name.replaceAll("[\u00a7&].", "").trim();
+            if (name.length() >= 2 && name.length() <= 48
+                    && name.matches("[A-Za-z0-9_.+\\- ]+")) {
+                names.add(name);
+            }
+        }
+        return names.isEmpty() ? null : names;
+    }
+
+    /** Records the first transaction ids of a connection. */
+    public static void observePacket(Object listener, Object packet) {
+        if (packet == null) {
+            return;
+        }
+        if (Types.isInstanceOf(packet, "net/minecraft/network/protocol/game/ClientboundLoginPacket")) {
+            transactions.clear();
+            keepAlives.clear();
+            payloadChannels.clear();
+            probing = false;
+            probeReported = false;
+            suggestionRequests.clear();
+            return;
+        }
+        if (Types.isInstanceOf(packet,
+                "net/minecraft/network/protocol/common/ClientboundPingPacket")) {
+            if (transactions.size() >= TRANSACTION_SAMPLE) {
+                return;
+            }
+            Object id = Reflect.call(packet, "getId");
+            if (!(id instanceof Number number)) {
+                id = Reflect.call(packet, "id");
+            }
+            if (id instanceof Number number) {
+                transactions.add(transactionId(number.intValue()));
+            }
+            return;
+        }
+        if (Types.isInstanceOf(packet,
+                "net/minecraft/network/protocol/common/ClientboundCustomPayloadPacket")) {
+            Object payload = Reflect.call(packet, "payload");
+            if (payload == null) {
+                payload = Reflect.call(packet, "getPayload");
+            }
+            Object type = payload == null ? null : Reflect.call(payload, "type");
+            Object id = type == null ? null : Reflect.call(type, "id");
+            if (id == null && type != null) {
+                id = Reflect.getField(type, "id");
+            }
+            if (id == null && payload != null) {
+                id = Reflect.call(payload, "getId");
+            }
+            if (id != null) {
+                payloadChannels.add(id.toString());
+            }
+            return;
+        }
+        if (Types.isInstanceOf(packet,
+                "net/minecraft/network/protocol/game/ClientboundCommandSuggestionsPacket")) {
+            handleSuggestions(packet);
+        }
+    }
+
+    /** Records the first keep-alive ids of a connection. */
+    public static void observeKeepAlive(Object listener, Object packet) {
+        if (packet == null || keepAlives.size() >= KEEP_ALIVE_SAMPLE) {
+            return;
+        }
+        Object id = Reflect.call(packet, "getId");
+        if (!(id instanceof Number number)) {
+            id = Reflect.call(packet, "id");
+        }
+        if (id instanceof Number number) {
+            keepAlives.add(number.longValue());
+        }
+    }
+
+    private static void handleSuggestions(Object packet) {
+        Object rawId = Reflect.call(packet, "getId");
+        if (!(rawId instanceof Number number)) {
+            rawId = Reflect.call(packet, "id");
+        }
+        if (!(rawId instanceof Number number)) {
+            return;
+        }
+        String input = suggestionRequests.remove(number.intValue());
+        if (input == null) {
+            return;
+        }
+        boolean root = "/".equals(input);
+        int before = probePlugins.size();
+        Object suggestions = Reflect.call(packet, "toSuggestions");
+        if (suggestions == null) {
+            suggestions = Reflect.call(packet, "getSuggestions");
+        }
+        Object list = suggestions == null ? null : Reflect.call(suggestions, "getList");
+        if (!(list instanceof Iterable<?> items)) {
+            return;
+        }
+        for (Object item : items) {
+            Object text = item == null ? null : Reflect.call(item, "getText");
+            if (text == null && item != null) {
+                text = Reflect.call(item, "text");
+            }
+            if (!(text instanceof String value)) {
+                continue;
+            }
+            if (root) {
+                int colon = value.indexOf(':');
+                if (colon > 0) {
+                    addProbePlugin(value.substring(0, colon));
+                }
+            } else {
+                addProbePlugin(value);
+            }
+        }
+        if (probePlugins.size() > before) {
+            suggestionHasNames = true;
+        }
+        AgentLog.info("[Bald Agent] Server probe: tab answer " + input
+                + " with " + probePlugins.size() + " names");
+    }
+
+    /** ViaVersion wraps a 1.8 transaction in a ping id with window 0. */
+    private static int transactionId(int pingId) {
+        return (pingId >>> 16) == 0x4000 ? (short) pingId : pingId;
+    }
+
+    private static List<String> guessAnticheats(Set<String> pluginNames) {
+        Map<String, List<Integer>> evidence = new LinkedHashMap<>();
+        List<Integer> ids = transactions.size() >= TRANSACTION_SAMPLE
+                ? new ArrayList<>(transactions.subList(0, TRANSACTION_SAMPLE)) : List.of();
+        List<Integer> diffs = differences(ids);
+        if (ids.size() >= TRANSACTION_SAMPLE) {
+            if (ids.get(0) == 0 && allEqual(diffs, -1)) {
+                score(evidence, "GrimAC", 75);
+            } else if (ids.get(0) >= -5 && ids.get(0) <= -1 && allEqual(diffs, -1)) {
+                score(evidence, "GrimAC", 40);
+            }
+            if (ids.get(1) - ids.get(0) != 1 && ids.get(1) >= -32768 && ids.get(1) <= -32700
+                    && allEqual(diffs.subList(1, diffs.size()), 1)) {
+                score(evidence, "Vulcan", 90);
+            }
+            if (ids.get(0) >= 95 && ids.get(0) <= 105 && allEqual(diffs, 1)) {
+                score(evidence, "Matrix", 60);
+            }
+            if (ids.get(0) >= -20005 && ids.get(0) <= -19995 && allEqual(diffs, 1)) {
+                score(evidence, "Matrix", 60);
+            }
+            if (ids.stream().allMatch(value -> value < 0) && distinct(diffs)) {
+                score(evidence, "Matrix", 50);
+            }
+            if (ids.get(0) == -32767 && ids.get(1) >= -3000 && ids.get(1) <= -2995
+                    && allEqual(diffs.subList(1, diffs.size()), -1)) {
+                score(evidence, "Karhu", 90);
+            }
+            if (ids.get(0) >= -3000 && ids.get(0) <= -2995 && allEqual(diffs, -1)) {
+                score(evidence, "Karhu", 60);
+            }
+            if (ids.get(0).equals(ids.get(1)) && allEqual(diffs.subList(2, diffs.size()), 1)) {
+                score(evidence, "Verus", 60);
+            }
+            if (allEqual(diffs, 1)) {
+                score(evidence, "Verus", 60);
+            }
+            if (diffs.get(0) >= 100 && allEqual(diffs.subList(1, diffs.size()), -1)) {
+                score(evidence, "Polar", 60);
+            }
+            if (allEqual(diffs, -1)) {
+                score(evidence, "Polar", 30);
+            }
+            if (ids.stream().allMatch(value -> value < -32768) && distinct(diffs)) {
+                score(evidence, "Intave", 85);
+            }
+            if (ids.get(0) >= -23767 && ids.get(0) <= -23762 && allEqual(diffs, 1)) {
+                score(evidence, "Intave", 85);
+            }
+            if (ids.get(0) <= -3001 && allEqual(diffs, -1)) {
+                score(evidence, "Intave", 50);
+            }
+            if (ids.get(0) < -3000 && ids.contains(0)) {
+                score(evidence, "Intave", 50);
+            }
+        }
+        long negativeKeepAlives = keepAlives.stream()
+                .filter(value -> value >= Short.MIN_VALUE && value <= -1L).count();
+        if (negativeKeepAlives >= 2) {
+            score(evidence, "Polar", 90);
+        }
+
+        boolean intaveChannel = hasChannel("intave");
+        boolean matrixChannel = hasChannel("matrix");
+        // A test server often registers every anticheat channel; then none of
+        // them is trustworthy, which is exactly what LiquidBounce does too.
+        if (!(intaveChannel && matrixChannel)) {
+            if (intaveChannel) {
+                score(evidence, "Intave", 95);
+            }
+            if (matrixChannel) {
+                score(evidence, "Matrix", 95);
+            }
+        }
+
+        for (String name : pluginNames) {
+            String anticheat = anticheatForPlugin(name);
+            if (anticheat != null) {
+                score(evidence, anticheat, 100);
+            }
+        }
+        for (String name : probeKnownAnticheats) {
+            score(evidence, name, 90);
+        }
+
+        List<Map.Entry<String, Integer>> ranked = new ArrayList<>();
+        for (Map.Entry<String, List<Integer>> entry : evidence.entrySet()) {
+            ranked.add(Map.entry(entry.getKey(), combined(entry.getValue())));
+        }
+        ranked.sort((left, right) -> {
+            int byScore = Integer.compare(right.getValue(), left.getValue());
+            return byScore != 0 ? byScore : left.getKey().compareToIgnoreCase(right.getKey());
+        });
+        List<String> result = new ArrayList<>();
+        for (Map.Entry<String, Integer> entry : ranked) {
+            if (entry.getValue() >= 30) {
+                result.add(entry.getKey() + " (" + entry.getValue() + "%)");
+            }
+        }
+        return result;
+    }
+
+    private static void score(Map<String, List<Integer>> evidence, String name, int certainty) {
+        evidence.computeIfAbsent(name, ignored -> new ArrayList<>()).add(certainty);
+    }
+
+    private static int combined(List<Integer> certainties) {
+        double doubt = 1.0;
+        for (int certainty : certainties) {
+            doubt *= 1.0 - Math.min(100, Math.max(1, certainty)) / 100.0;
+        }
+        return (int) Math.round((1.0 - doubt) * 100.0);
+    }
+
+    private static String anticheatForPlugin(String name) {
+        String key = normalizeName(name);
+        for (Map.Entry<String, String> entry : ANTICHEATS.entrySet()) {
+            if (normalizeName(entry.getKey()).equals(key)) {
+                return entry.getValue();
+            }
+        }
+        return null;
+    }
+
+    private static boolean hasChannel(String namespace) {
+        for (String channel : payloadChannels) {
+            int colon = channel.indexOf(':');
+            if (colon > 0 && channel.substring(0, colon).equalsIgnoreCase(namespace)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String colorPlugins(Set<String> names) {
+        List<String> parts = new ArrayList<>();
+        for (String name : names) {
+            parts.add(anticheatForPlugin(name) == null ? name : "\u00a7c" + name + "\u00a7f");
+        }
+        return String.join("\u00a77, \u00a7f", parts);
+    }
+
+    private static String fingerprintEvidence() {
+        List<String> parts = new ArrayList<>();
+        if (!transactions.isEmpty()) {
+            parts.add("pings=" + transactions);
+        }
+        if (!keepAlives.isEmpty()) {
+            parts.add("keep-alives=" + keepAlives.size());
+        }
+        if (!payloadChannels.isEmpty()) {
+            List<String> channels = new ArrayList<>(payloadChannels);
+            if (channels.size() > 4) {
+                channels = new ArrayList<>(channels.subList(0, 4));
+                channels.add("...");
+            }
+            parts.add("channels=" + String.join(",", channels));
+        }
+        return String.join("; ", parts);
+    }
+
+    private static List<Integer> differences(List<Integer> ids) {
+        List<Integer> result = new ArrayList<>();
+        for (int index = 1; index < ids.size(); index++) {
+            result.add(ids.get(index) - ids.get(index - 1));
+        }
+        return result;
+    }
+
+    private static boolean allEqual(List<Integer> values, int expected) {
+        return !values.isEmpty() && values.stream().allMatch(value -> value == expected);
+    }
+
+    private static boolean distinct(List<Integer> values) {
+        return new HashSet<>(values).size() == values.size();
     }
 
     private static List<String> detect(Map<String, String> table, Set<String> words,
@@ -720,15 +1236,20 @@ public final class ClientCommands {
      * already sent through it.
      */
     private static String recentChat() {
+        return String.join(" ", recentChatLines());
+    }
+
+    /** Recent chat lines in order, without the scan's own output. */
+    private static List<String> recentChatLines() {
         Object minecraft = Reflect.instance();
         Object hud = minecraft == null ? null
                 : Reflect.fieldOfType(minecraft, "net/minecraft/client/gui/hud/InGameHud");
         Object chat = hud == null ? null : Reflect.call(hud, "getChatHud");
         Object raw = chat == null ? null : Reflect.getField(chat, "field_2061");
         if (!(raw instanceof List<?> lines)) {
-            return "";
+            return List.of();
         }
-        StringBuilder builder = new StringBuilder();
+        List<String> result = new ArrayList<>();
         int start = Math.max(0, lines.size() - 120);
         for (int index = start; index < lines.size(); index++) {
             Object line = lines.get(index);
@@ -737,22 +1258,27 @@ public final class ClientCommands {
             if (value instanceof String text) {
                 // The scan's own output must never feed the next scan, or one
                 // run would teach the next one every name it printed.
-                if (ownLine(text)) {
-                    continue;
+                if (!ownLine(text)) {
+                    result.add(text);
                 }
-                builder.append(text).append(' ');
             }
         }
-        return builder.toString();
+        return result;
     }
 
     private static boolean ownLine(String text) {
         return text.contains("Bald Client")
                 || text.contains("Anticheats:")
+                || text.contains("Anticheat:")
                 || text.contains("Plugins:")
+                || text.contains("Plugins (")
                 || text.contains("Other plugin commands:")
                 || text.contains("Velocity proxy")
                 || text.contains("libraries like Vault")
+                || text.contains("Only what the server")
+                || text.contains("Probing ")
+                || text.contains("Methods:")
+                || text.contains("Fingerprint:")
                 || text.contains("Software:");
     }
 

@@ -378,6 +378,10 @@ val genDescriptors = tasks.register("genDescriptors") {
             "CHAT_MESSAGE" to Triple("net/minecraft/client/multiplayer/ClientPacketListener", "sendChat", "(Ljava/lang/String;)V"),
             "CHAT_COMMAND" to Triple("net/minecraft/client/multiplayer/ClientPacketListener", "sendCommand", "(Ljava/lang/String;)V"),
             "KEEP_ALIVE" to Triple("net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl", "handleKeepAlive", "ClientboundKeepAlivePacket;)V"),
+            "PING" to Triple("net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl", "handlePing", "ClientboundPingPacket;)V"),
+            "CUSTOM_PAYLOAD" to Triple("net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl", "handleCustomPayload", "ClientboundCustomPayloadPacket;)V"),
+            "COMMAND_SUGGESTIONS" to Triple("net/minecraft/client/multiplayer/ClientPacketListener", "handleCommandSuggestions", "ClientboundCommandSuggestionsPacket;)V"),
+            "LOGIN" to Triple("net/minecraft/client/multiplayer/ClientPacketListener", "handleLogin", "ClientboundLoginPacket;)V"),
             "DELTA_TIMER" to Triple("net/minecraft/client/DeltaTracker\$Timer", "advanceTime", "(JZ)I"),
         )
 

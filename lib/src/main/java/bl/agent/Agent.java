@@ -17,6 +17,7 @@ import bl.agent.hook.OverlayMessageHook;
 import bl.agent.hook.PacketHook;
 import bl.agent.hook.PositionCorrectionHook;
 import bl.agent.hook.ReceiveMotionHook;
+import bl.agent.hook.ReceivePacketHook;
 import bl.agent.hook.RenderLevelHook;
 import bl.agent.hook.SendPositionHook;
 import bl.agent.hook.SetScreenHook;
@@ -59,6 +60,12 @@ public final class Agent {
             patcher.register(Descriptors.CLASS_OVERLAY_MESSAGE, new OverlayMessageHook());
             patcher.register(Descriptors.CLASS_CHAT_MESSAGE, new ChatCommandHook());
             patcher.register(Descriptors.CLASS_KEEP_ALIVE, new KeepAliveHook());
+            patcher.register(Descriptors.CLASS_PING, new ReceivePacketHook(Descriptors.PING));
+            patcher.register(Descriptors.CLASS_CUSTOM_PAYLOAD,
+                    new ReceivePacketHook(Descriptors.CUSTOM_PAYLOAD));
+            patcher.register(Descriptors.CLASS_COMMAND_SUGGESTIONS,
+                    new ReceivePacketHook(Descriptors.COMMAND_SUGGESTIONS));
+            patcher.register(Descriptors.CLASS_LOGIN, new ReceivePacketHook(Descriptors.LOGIN));
             patcher.register(Descriptors.CLASS_DELTA_TIMER, new TimerHook());
             instrumentation.addTransformer(patcher, true);
             AgentLog.info("[Bald Agent] Waiting for the game classloader before initializing modules");

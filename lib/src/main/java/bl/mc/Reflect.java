@@ -588,6 +588,28 @@ public final class Reflect {
         }
     }
 
+    /**
+     * Rotates by a delta through {@code Entity.changeLookDirection}, the same
+     * method the mouse uses. In 1.21.11 that method scales the cursor delta by
+     * 0.15 and advances {@code lastYaw}/{@code lastPitch} by the same amount,
+     * so the camera follows a real per-frame slide instead of snapping between
+     * tick angles.
+     */
+    public static void applyMouseDelta(float yawDelta, float pitchDelta) {
+        Object player = player();
+        if (player == null) {
+            return;
+        }
+        if (invoke(player, "changeLookDirection", yawDelta / 0.15, pitchDelta / 0.15)) {
+            return;
+        }
+        float yaw = yaw();
+        float pitch = pitch();
+        setFieldAny(player, yaw, "yRotO", "lastYaw", "prevYaw");
+        setFieldAny(player, pitch, "xRotO", "lastPitch", "prevPitch");
+        applyRotation(yaw + yawDelta, pitch + pitchDelta);
+    }
+
     public static float yaw() {
         Object player = player();
         if (player == null) {

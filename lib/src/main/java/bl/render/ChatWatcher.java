@@ -26,6 +26,7 @@ public final class ChatWatcher {
     private static final int SCAN_LIMIT = 40;
 
     private final Deque<Line> lines = new ArrayDeque<>();
+    private final Deque<String> pending = new ArrayDeque<>();
     private Object lastSeen;
     private long lastPollMillis = Long.MIN_VALUE;
 
@@ -65,11 +66,23 @@ public final class ChatWatcher {
         }
         for (String text : fresh) {
             lines.addLast(new Line(now, text));
+            pending.addLast(text);
+        }
+        while (pending.size() > MAX_LINES) {
+            pending.removeFirst();
         }
         while (lines.size() > MAX_LINES) {
             lines.removeFirst();
         }
         lines.removeIf(line -> now - line.at() > BUFFER_MILLIS);
+    }
+
+    /** Lines that arrived since the previous call, oldest first. */
+    public List<String> drain(long now) {
+        poll(now);
+        List<String> out = new ArrayList<>(pending);
+        pending.clear();
+        return out;
     }
 
     /** True when {@code name} appears in a buffered line at or after {@code sinceMillis}. */
@@ -90,6 +103,7 @@ public final class ChatWatcher {
 
     public void clear() {
         lines.clear();
+        pending.clear();
         lastSeen = null;
     }
 
@@ -135,9 +149,31 @@ public final class ChatWatcher {
         if (chat == null) {
             return null;
         }
-        // ChatHud keeps the full list in a private field with no accessor.
+        // ChatHud keeps the full list in a private field with no accessor. The
+        // intermediary name is mapped at runtime; a plain List field fallback
+        // covers runtimes where that alias is missing.
         Object raw = Reflect.getField(chat, "field_2061");
-        return raw instanceof List<?> list ? list : null;
+        if (raw == null) {
+            raw = Reflect.getFieldAny(chat, "messages", "allMessages");
+        }
+        if (raw instanceof List<?> list) {
+            return list;
+        }
+        for (java.lang.reflect.Field field : chat.getClass().getDeclaredFields()) {
+            if (!List.class.isAssignableFrom(field.getType())) {
+                continue;
+            }
+            try {
+                field.setAccessible(true);
+                Object value = field.get(chat);
+                if (value instanceof List<?> fallback) {
+                    return fallback;
+                }
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                // Try the next list-shaped field.
+            }
+        }
+        return null;
     }
 
     private static String textOf(Object line) {

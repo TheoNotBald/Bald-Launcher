@@ -46,6 +46,14 @@ public final class Packets {
                 collision instanceof Boolean value && value);
     }
 
+    /** Rotation-only movement packet, used to flick the server-side yaw for one packet. */
+    public static Object look(float yaw, float pitch, boolean onGround,
+            boolean horizontalCollision) {
+        return construct("net/minecraft/network/packet/c2s/play/PlayerMoveC2SPacket$LookAndOnGround",
+                new Class<?>[] { float.class, float.class, boolean.class, boolean.class },
+                yaw, pitch, onGround, horizontalCollision);
+    }
+
     public static Object position(double x, double y, double z, boolean onGround,
             boolean horizontalCollision) {
         return construct("net/minecraft/network/packet/c2s/play/PlayerMoveC2SPacket$PositionAndOnGround",
@@ -56,6 +64,35 @@ public final class Packets {
     public static Object keepAlive(long id) {
         return construct("net/minecraft/network/packet/c2s/common/KeepAliveC2SPacket",
                 new Class<?>[] { long.class }, id);
+    }
+
+    /**
+     * Asks the server to tab-complete a command. Bukkit suggests every plugin
+     * name for {@code /version <tab>}, which is how the scan finds plugins that
+     * have no namespaced command of their own.
+     */
+    public static Object commandSuggestion(int id, String command) {
+        return construct("net/minecraft/network/protocol/game/ServerboundCommandSuggestionPacket",
+                new Class<?>[] { int.class, String.class }, id, command);
+    }
+
+    /** Builds a raw attack packet for the deferred combat path. */
+    public static boolean attackEntity(Object target, boolean sneaking) {
+        if (target == null) {
+            return false;
+        }
+        Class<?> type = Types.find("net/minecraft/network/protocol/game/ServerboundInteractPacket");
+        if (type == null) {
+            type = Types.find("net/minecraft/network/packet/c2s/play/PlayerInteractEntityC2SPacket");
+        }
+        if (type == null) {
+            return false;
+        }
+        Object packet = Reflect.call(type, "createAttackPacket", target, sneaking);
+        if (packet == null) {
+            packet = Reflect.call(type, "attack", target, sneaking);
+        }
+        return send(packet);
     }
 
     /** Tells the server which hotbar slot the client switched to. */

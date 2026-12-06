@@ -16,6 +16,9 @@ public final class GameRenderHook implements ClassHook {
     @Override
     public void apply(ClassNode node) {
         for (MethodNode method : Hooks.find(node, Descriptors.GAME_RENDER)) {
+            InsnList head = new InsnList();
+            head.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "bl/Bl", "onFrame", "()V", false));
+            method.instructions.insert(head);
             for (AbstractInsnNode insn = method.instructions.getFirst(); insn != null; insn = insn.getNext()) {
                 if (insn.getOpcode() == Opcodes.RETURN) {
                     InsnList list = new InsnList();

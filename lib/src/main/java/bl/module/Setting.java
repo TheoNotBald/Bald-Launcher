@@ -17,6 +17,7 @@ public final class Setting {
         ENUM,
         COLOR,
         KEY,
+        TEXT,
         LIST
     }
 
@@ -35,6 +36,8 @@ public final class Setting {
     private double dmin;
     private double dmax;
     private List<String> options;
+    private String text = "";
+    private int textLimit = 128;
     private String selectionKind = "";
     private final Set<String> selection = new LinkedHashSet<>();
 
@@ -113,9 +116,38 @@ public final class Setting {
     }
 
     public static Setting key(String name, int value) {
-        Setting setting = new Setting(name, Type.KEY, () -> true);
+        return key(name, value, () -> true);
+    }
+
+    public static Setting key(String name, int value, BooleanSupplier visibility) {
+        Setting setting = new Setting(name, Type.KEY, visibility);
         setting.key = value;
         return setting;
+    }
+
+    /** Free text edited in the dashboard; newlines are rejected by the config format. */
+    public static Setting text(String name, String value) {
+        return text(name, value, 128);
+    }
+
+    public static Setting text(String name, String value, int maxLength) {
+        return text(name, value, maxLength, () -> true);
+    }
+
+    public static Setting text(String name, String value, int maxLength,
+            BooleanSupplier visibility) {
+        if (maxLength < 8 || maxLength > 1024) {
+            throw new IllegalArgumentException("Invalid text setting length: " + name);
+        }
+        Setting setting = new Setting(name, Type.TEXT, visibility);
+        setting.textLimit = maxLength;
+        setting.setText(value == null ? "" : value);
+        return setting;
+    }
+
+    /** A multi-select list of item ids such as {@code minecraft:trident}. */
+    public static Setting items(String name, String... defaults) {
+        return selection(name, "item", defaults);
     }
 
     /** A multi-select list of block ids such as {@code minecraft:diamond_ore}. */
@@ -129,7 +161,7 @@ public final class Setting {
     }
 
     public static Setting selection(String name, String kind, String... defaults) {
-        if (kind == null || !(kind.equals("block") || kind.equals("entity"))) {
+        if (kind == null || !(kind.equals("block") || kind.equals("entity") || kind.equals("item"))) {
             throw new IllegalArgumentException("Unknown selection kind: " + kind);
         }
         Setting setting = new Setting(name, Type.LIST, () -> true);
@@ -163,6 +195,19 @@ public final class Setting {
 
     public String getEnum() {
         return choice;
+    }
+
+    public String getText() {
+        return text;
+    }
+
+    public int getTextLimit() {
+        return textLimit;
+    }
+
+    public void setText(String value) {
+        String cleaned = value == null ? "" : value.replace('\r', ' ').replace('\n', ' ');
+        text = cleaned.length() > textLimit ? cleaned.substring(0, textLimit) : cleaned;
     }
 
     public <E extends Enum<E>> E getEnum(Class<E> enumType) {
@@ -304,6 +349,7 @@ public final class Setting {
             case ENUM -> choice;
             case COLOR -> String.format("#%06X", color & 0xFFFFFF);
             case KEY -> key == 0 ? "-" : String.valueOf(key);
+            case TEXT -> text;
             case LIST -> selection.size() + " selected";
         };
     }

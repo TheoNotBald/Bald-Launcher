@@ -1,23 +1,32 @@
 package bl.module.combat;
 
+import bl.Bl;
+import bl.event.events.FrameEvent;
 import bl.mc.Reflect;
 import bl.mc.Worlds;
-import bl.rotation.RotationManager;
 import bl.module.Category;
 import bl.module.Module;
 import bl.module.Setting;
+import bl.rotation.SmoothAim;
 
 public final class AimAssist extends Module {
 
     private final Setting range = setting(Setting.decimal("Range", 4.5, 2.0, 6.0));
     private final Setting strength = setting(Setting.decimal("Strength", 0.35, 0.05, 1.0));
+    private final Setting turnSpeed = setting(Setting.integer("Turn speed", 900, 60, 7200));
     private final Setting players = setting(Setting.bool("Target players", true));
     private final Setting mobs = setting(Setting.bool("Target hostile mobs", true));
 
+    private final SmoothAim smoothAim = new SmoothAim();
     private Object target;
 
     public AimAssist() {
         super("AimAssist", Category.COMBAT, true);
+        Bl.bus().subscribe(this, FrameEvent.class, event -> {
+            if (enabled) {
+                frame(event.nanos);
+            }
+        });
     }
 
     @Override
@@ -25,6 +34,8 @@ public final class AimAssist extends Module {
         // KillAura owns the rotation when it has a live target; two writers cause missed swings.
         if (KillAura.INSTANCE != null && KillAura.INSTANCE.enabled
                 && KillAura.INSTANCE.currentTarget() != null) {
+            target = null;
+            smoothAim.reset();
             return;
         }
         Object player = Reflect.player();
@@ -32,6 +43,7 @@ public final class AimAssist extends Module {
         if (player == null || minecraft == null
                 || Reflect.fieldOfType(minecraft, "net/minecraft/client/gui/screens/Screen") != null) {
             target = null;
+            smoothAim.reset();
             return;
         }
 
@@ -39,6 +51,35 @@ public final class AimAssist extends Module {
             target = select(player);
         }
         if (target == null) {
+            smoothAim.reset();
+        }
+    }
+
+    @Override
+    protected void onDisable() {
+        target = null;
+        smoothAim.reset();
+    }
+
+    private void frame(long now) {
+        if (KillAura.INSTANCE != null && KillAura.INSTANCE.enabled
+                && KillAura.INSTANCE.currentTarget() != null) {
+            smoothAim.reset();
+            return;
+        }
+        if (AutoKbDisplace.INSTANCE != null && AutoKbDisplace.INSTANCE.isTurning()) {
+            smoothAim.reset();
+            return;
+        }
+        Object player = Reflect.player();
+        Object minecraft = Reflect.instance();
+        if (player == null || minecraft == null
+                || Reflect.fieldOfType(minecraft, "net/minecraft/client/gui/screens/Screen") != null) {
+            smoothAim.reset();
+            return;
+        }
+        if (target == null || !isValidTarget(player, target)) {
+            smoothAim.reset();
             return;
         }
 
@@ -50,21 +91,8 @@ public final class AimAssist extends Module {
         targetPitch = Math.max(-90.0f, Math.min(90.0f, targetPitch));
 
         float strengthValue = (float) strength.getDouble();
-        float maxTurn = 5.0f + 20.0f * strengthValue;
         float response = 0.25f + 0.40f * strengthValue;
-        float yawDelta = clamp(wrap(targetYaw - Reflect.yaw()), -maxTurn, maxTurn);
-        float pitchDelta = clamp(targetPitch - Reflect.pitch(), -maxTurn * 0.75f, maxTurn * 0.75f);
-        float nextYaw = Reflect.yaw() + yawDelta * response;
-        float nextPitch = Reflect.pitch() + pitchDelta * response;
-
-        if (Math.abs(wrap(nextYaw - Reflect.yaw())) < 0.02f
-                && Math.abs(nextPitch - Reflect.pitch()) < 0.02f) {
-            return;
-        }
-        float step = RotationManager.gcdStep(Reflect.sensitivity());
-        Reflect.applyRotation(
-                RotationManager.snapToStep(nextYaw, step),
-                RotationManager.snapToStep(nextPitch, step));
+        smoothAim.toward(targetYaw, targetPitch, turnSpeed.getInt(), response, now);
     }
 
     private Object select(Object player) {
@@ -105,16 +133,5 @@ public final class AimAssist extends Module {
     private boolean isTargetType(Object entity) {
         return (players.getBool() && Worlds.isPlayer(entity))
                 || (mobs.getBool() && Worlds.isHostileMob(entity));
-    }
-
-    private float wrap(float angle) {
-        angle %= 360.0f;
-        if (angle >= 180.0f) angle -= 360.0f;
-        if (angle < -180.0f) angle += 360.0f;
-        return angle;
-    }
-
-    private float clamp(float value, float min, float max) {
-        return Math.max(min, Math.min(max, value));
     }
 }

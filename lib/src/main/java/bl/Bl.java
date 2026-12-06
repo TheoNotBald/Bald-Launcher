@@ -21,6 +21,7 @@ import bl.event.EventBus;
 import bl.event.events.AttackEvent;
 import bl.event.events.BlockQueryEvent;
 import bl.event.events.EyeHeightEvent;
+import bl.event.events.FrameEvent;
 import bl.event.events.Render2DEvent;
 import bl.event.events.RenderLevelEvent;
 import bl.event.events.ReceiveMotionEvent;
@@ -33,10 +34,18 @@ import bl.module.Category;
 import bl.module.Module;
 import bl.module.Setting;
 import bl.module.combat.AimAssist;
+import bl.module.combat.AnchorAura;
+import bl.module.combat.AttributeSwap;
+import bl.module.combat.AutoKbDisplace;
 import bl.module.combat.AutoShield;
+import bl.module.combat.AutoStun;
+import bl.module.combat.AutoStunSlam;
+import bl.module.combat.AutoTrap;
 import bl.module.combat.AutoWeapon;
 import bl.module.combat.BowAim;
 import bl.module.combat.AutoClicker;
+import bl.module.combat.CrystalAura;
+import bl.module.combat.CrystalOptimizer;
 import bl.module.combat.Criticals;
 import bl.module.combat.KillAura;
 import bl.module.combat.Hitboxes;
@@ -49,11 +58,14 @@ import bl.module.combat.Velocity;
 import bl.module.movement.Flight;
 import bl.module.movement.AirJump;
 import bl.module.movement.ElytraSpeed;
+import bl.module.movement.GhostBlock;
+import bl.module.movement.InventoryMove;
 import bl.module.movement.NoClip;
 import bl.module.movement.Scaffold;
 import bl.module.movement.AntiWeb;
 import bl.module.movement.AutoSwim;
 import bl.module.movement.FastLadder;
+import bl.module.movement.Jesus;
 import bl.module.movement.FastBreak;
 import bl.module.movement.LongJump;
 import bl.module.movement.NoFall;
@@ -69,12 +81,15 @@ import bl.module.movement.Timer;
 import bl.module.player.AutoRespawn;
 import bl.module.player.AutoArmor;
 import bl.module.player.AutoEat;
+import bl.module.player.AutoFillHand;
+import bl.module.player.ChestStealer;
 import bl.module.player.AutoFish;
 import bl.module.player.AutoLoot;
 import bl.module.player.AutoTool;
 import bl.module.player.AutoTotem;
 import bl.module.player.FastEat;
 import bl.module.player.KeyHoldModule;
+import bl.module.player.PotionSaver;
 import bl.module.render.ESP;
 import bl.module.render.GhostLog;
 import bl.module.render.ItemESP;
@@ -87,6 +102,9 @@ import bl.module.world.AutoMine;
 import bl.module.world.AutoReplant;
 import bl.module.world.SpeedMine;
 import bl.module.world.TreeFeller;
+import bl.module.misc.AutoChatGame;
+import bl.module.misc.BotBook;
+import bl.module.misc.Macros;
 import bl.module.misc.PingSpoof;
 import bl.mc.Reflect;
 import bl.mc.Types;
@@ -118,7 +136,7 @@ public final class Bl {
     private boolean rightShiftDown;
     private boolean pendingForeignMenu;
     private boolean menuKeyFailureReported;
-    private Method glfwGetKey;
+    private static Method glfwGetKey;
 
     private Bl() {
     }
@@ -242,6 +260,7 @@ public final class Bl {
             return false;
         }
         try {
+            ClientCommands.observeKeepAlive(listener, packet);
             PingSpoof spoof = PingSpoof.INSTANCE;
             return spoof != null && spoof.enabled && spoof.onKeepAlive(listener, packet);
         } catch (Throwable t) {
@@ -262,6 +281,33 @@ public final class Bl {
     /** Right Shift is consumed by the agent before any other key handler sees it. */
     public static boolean isMenuKey(int key) {
         return !destroyed && key == 344;
+    }
+
+    /**
+     * Raw GLFW key state. Movement keys are normally cleared while a screen is
+     * open, so InventoryMove reads the physical key instead of the binding.
+     */
+    public static boolean isPhysicalKeyDown(int keyCode) {
+        if (destroyed || keyCode < 0) {
+            return false;
+        }
+        try {
+            Object minecraft = Reflect.instance();
+            Object window = minecraft == null ? null : Reflect.call(minecraft, "getWindow");
+            if (window == null) {
+                return false;
+            }
+            long handle = findWindowHandle(window);
+            if (glfwGetKey == null) {
+                Class<?> glfw = Class.forName("org.lwjgl.glfw.GLFW", true,
+                        minecraft.getClass().getClassLoader());
+                glfwGetKey = glfw.getMethod("glfwGetKey", long.class, int.class);
+            }
+            Object state = glfwGetKey.invoke(null, handle, keyCode);
+            return state instanceof Number number && number.intValue() == 1;
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     /**
@@ -319,6 +365,12 @@ public final class Bl {
 
     private void openPendingMenu() {
         if (destroyed || !pendingForeignMenu) {
+            return;
+        }
+        if (gui.isWorldLoading()) {
+            // A screen opened during the world-load hand-off pauses the
+            // integrated server and leaves the player in unloaded chunks.
+            // Keep the request pending until the loading screen is gone.
             return;
         }
         pendingForeignMenu = false;
@@ -390,20 +442,22 @@ public final class Bl {
     private void register() {
         add(new KillAura(), new Reach(), new Hitboxes(), new MaceKill(), new MaceDMG(), new Velocity(),
                 new AutoClicker(), new Criticals(), new TriggerBot(),
-                new AimAssist(), new AutoWeapon(), new AutoShield(), new ShieldImportance(), new BowAim());
+                new AimAssist(), new AutoWeapon(), new AutoShield(), new ShieldImportance(), new BowAim(),
+                new AttributeSwap(), new AutoStun(), new AutoStunSlam(), new AutoKbDisplace(),
+                new CrystalAura(), new CrystalOptimizer(), new AnchorAura(), new AutoTrap());
         add(new Sprint(), new Step(), new NoFall(), new Speed(), new Flight(), new LongJump(), new SafeWalk(),
                 new Timer(), new AirJump(), new NoJumpDelay(), new Spider(), new ReverseStep(),
-                new NoSlow(), new AutoSwim(), new FastLadder(), new AntiWeb(),
-                new Scaffold(), new NoClip(), new ElytraSpeed());
+                new NoSlow(), new AutoSwim(), new FastLadder(), new AntiWeb(), new Jesus(),
+                new Scaffold(), new InventoryMove(), new GhostBlock(), new NoClip(), new ElytraSpeed());
         add(new AutoRespawn(), new FastPlace());
         add(new AutoEat(), new FastEat(), new AutoTool(), new AutoArmor(), new AutoTotem(),
-                new AutoFish(), new AutoLoot());
+                new AutoFish(), new AutoLoot(), new ChestStealer(), new AutoFillHand(), new PotionSaver());
         add(new FastBreak(), new SpeedMine(), new AutoMine(), new AutoFarm(), new TreeFeller(), new AutoReplant(),
                 new KeyHoldModule("AutoWalk", "keyUp"),
                 new KeyHoldModule("AutoJump", "keyJump"), new KeyHoldModule("HoldSneak", "keyShift"),
                 new KeyHoldModule("HoldSprint", "keySprint"), new KeyHoldModule("HoldUse", "keyUse"));
         add(new ESP(), new Tracers(), new Nametags(), new ItemESP(), new BlockESP(), new GhostLog());
-        add(new PingSpoof());
+        add(new Macros(), new AutoChatGame(), new BotBook(), new PingSpoof());
 
         bus.subscribe(SetScreenEvent.class, event -> {
             if (event.screen == null) {
@@ -436,6 +490,7 @@ public final class Bl {
             instance.rotations.tick();
             instance.gui.tick();
             ClientCommands.installCommandEntry();
+            ClientCommands.tickServerProbe();
             instance.openPendingMenu();
             for (Module module : new ArrayList<>(instance.modules)) {
                 if (!module.enabled) {
@@ -524,6 +579,23 @@ public final class Bl {
             }
             net.minecraft.entity.Entity maceTarget = target instanceof net.minecraft.entity.Entity entity
                     ? entity : null;
+            AttributeSwap attributeSwap = AttributeSwap.INSTANCE;
+            if (attributeSwap != null) {
+                attributeSwap.beforeAttack(player, maceTarget);
+            }
+            AutoKbDisplace kbDisplace = AutoKbDisplace.INSTANCE;
+            boolean deferredKb = kbDisplace != null
+                    && kbDisplace.beforeAttack(player, maceTarget);
+            AutoStun autoStun = AutoStun.INSTANCE;
+            if (autoStun != null) {
+                autoStun.beforeAttack(player, maceTarget);
+            }
+            if (deferredKb) {
+                // AutoKbDisplace owns the hit now. Packet mode sends it on the
+                // next tick after the normal movement packet carried the side
+                // yaw; Real mode sends it after the visible turn settles.
+                return;
+            }
             MaceKill maceKill = MaceKill.INSTANCE;
             MaceDMG maceDmg = MaceDMG.INSTANCE;
             boolean killEnabled = maceKill != null && maceKill.enabled;
@@ -544,8 +616,20 @@ public final class Bl {
                 }
             }
         }
-        if (gameMode == null || !bl.mc.Reflect.invoke(gameMode, "bald$originalAttack", player, target)) {
-            throw new IllegalStateException("Could not invoke original Minecraft attack method");
+        try {
+            if (gameMode == null
+                    || !bl.mc.Reflect.invoke(gameMode, "bald$originalAttack", player, target)) {
+                throw new IllegalStateException("Could not invoke original Minecraft attack method");
+            }
+        } finally {
+            AutoKbDisplace kbDisplace = AutoKbDisplace.INSTANCE;
+            if (kbDisplace != null) {
+                kbDisplace.afterAttack(player);
+            }
+            AutoStun autoStun = AutoStun.INSTANCE;
+            if (autoStun != null) {
+                autoStun.afterAttack(player);
+            }
         }
     }
 
@@ -699,6 +783,21 @@ public final class Bl {
         }
     }
 
+    /**
+     * Entry point for incoming game/config packets the server probe watches.
+     * The vanilla handler still runs afterwards; nothing is cancelled here.
+     */
+    public static void onIncomingPacket(Object listener, Object packet) {
+        if (destroyed || packet == null) {
+            return;
+        }
+        try {
+            ClientCommands.observePacket(listener, packet);
+        } catch (Throwable t) {
+            reportFailure("Server probe", t);
+        }
+    }
+
     public static void onSendPosition() {
         if (destroyed) {
             return;
@@ -727,6 +826,17 @@ public final class Bl {
             fault(t);
         } finally {
             EspScene.get().end();
+        }
+    }
+
+    public static void onFrame() {
+        if (destroyed || instance == null) {
+            return;
+        }
+        try {
+            instance.bus.post(new FrameEvent(System.nanoTime()));
+        } catch (Throwable t) {
+            fault(t);
         }
     }
 
@@ -811,6 +921,10 @@ public final class Bl {
                     saveConfiguration();
                 }
             }
+            Macros macros = Macros.INSTANCE;
+            if (macros != null) {
+                macros.onKeyPressed(keyCode);
+            }
         } catch (Throwable t) {
             fault(t);
         }
@@ -858,7 +972,7 @@ public final class Bl {
             Object currentScreen = bl.mc.Reflect.getField(minecraft, "currentScreen");
             // Right Shift may close the agent's own dashboard, but it must not
             // open over chat, the pause menu, or any other player screen.
-            if (pressed && !rightShiftDown
+            if (pressed && !rightShiftDown && !gui.isWorldLoading()
                     && (currentScreen == null || gui.isOpen())) {
                 AgentLog.info("[Bald Agent] Right Shift received by agent");
                 gui.toggle(minecraft, bl.mc.RuntimeMappings.namespace());
@@ -1223,6 +1337,7 @@ public final class Bl {
             case ENUM -> setting.getEnum();
             case COLOR -> Integer.toString(setting.getColor());
             case KEY -> Integer.toString(setting.getKey());
+            case TEXT -> setting.getText();
             case LIST -> String.join(",", setting.getSelection());
         };
     }
@@ -1236,6 +1351,7 @@ public final class Bl {
                 case ENUM -> setting.setEnum(value);
                 case COLOR -> setting.setColor(Integer.parseInt(value));
                 case KEY -> setting.setKey(Integer.parseInt(value));
+                case TEXT -> setting.setText(value);
                 case LIST -> setting.setSelection(Arrays.stream(value.split(","))
                         .filter(part -> !part.isBlank())
                         .toList());

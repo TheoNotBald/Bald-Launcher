@@ -34,6 +34,7 @@ public final class IconCatalog {
 
     public static final String BLOCK = "block";
     public static final String ENTITY = "entity";
+    public static final String ITEM = "item";
 
     public record Entry(String kind, String id, String name) {
     }
@@ -215,7 +216,8 @@ public final class IconCatalog {
         if (type == null) {
             return null;
         }
-        return Reflect.call(type, BLOCK.equals(kind) ? "BLOCK" : "ENTITY_TYPE");
+        return Reflect.call(type, BLOCK.equals(kind) ? "BLOCK"
+                : ITEM.equals(kind) ? "ITEM" : "ENTITY_TYPE");
     }
 
     private static boolean isUnrenderableAir(String kind, String id) {
@@ -263,6 +265,8 @@ public final class IconCatalog {
                 candidates.add(base + "s.png");
                 candidates.add(base + "_block.png");
             }
+        } else if (ITEM.equals(kind)) {
+            candidates.add(path + ".png");
         } else {
             candidates.add(path + "_spawn_egg.png");
             if ("player".equals(path)) {

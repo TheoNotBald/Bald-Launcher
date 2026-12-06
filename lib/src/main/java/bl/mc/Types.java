@@ -24,7 +24,10 @@ public final class Types {
         // the last transformed hook class and must not disable the agent.
         for (String runtimeName : RuntimeMappings.classNames(internalName)) {
             try {
-                return Optional.of(Class.forName(runtimeName.replace('/', '.'), true, loader));
+                // Load without initializing: registries and packet statics are
+                // not ready when the agent reflects on them, and static field
+                // access initializes the class when the game actually needs it.
+                return Optional.of(Class.forName(runtimeName.replace('/', '.'), false, loader));
             } catch (ClassNotFoundException | LinkageError ignored) {
                 // Fall through to the next alias.
             }

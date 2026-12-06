@@ -18,6 +18,8 @@ public final class RuntimeMappings {
     private static final Map<String, String[]> classes = new HashMap<>();
     private static final Map<String, String> namedClasses = new HashMap<>();
     private static final Map<String, Set<String>> classAliases = new HashMap<>();
+    private static final Map<String, Set<String>> allClassNames = new HashMap<>();
+    private static final Map<String, List<String[]>> groupClasses = new HashMap<>();
     private static final Map<String, List<String[]>> methodsByOwner = new HashMap<>();
     private static final Map<String, List<String[]>> fieldsByOwner = new HashMap<>();
 
@@ -68,14 +70,18 @@ public final class RuntimeMappings {
             String named = namedClasses.get(internalName);
             aliases = named == null ? null : classes.get(named);
         }
-        if (aliases == null) {
-            return List.of(internalName);
-        }
         Set<String> names = new LinkedHashSet<>();
-        if (namespace >= 0 && namespace + 1 < aliases.length) {
+        if (aliases != null && namespace >= 0 && namespace + 1 < aliases.length) {
             names.add(aliases[namespace + 1]);
         }
-        names.addAll(Arrays.asList(aliases));
+        Set<String> everyName = allClassNames.get(internalName);
+        if (everyName != null) {
+            names.addAll(everyName);
+        } else if (aliases != null) {
+            names.addAll(Arrays.asList(aliases));
+        } else {
+            names.add(internalName);
+        }
         return new ArrayList<>(names);
     }
 
@@ -85,20 +91,15 @@ public final class RuntimeMappings {
         }
         String actualName = type.getName().replace('.', '/');
         String expectedName = namedInternalName.replace('.', '/');
-        String[] aliases = classes.get(expectedName);
+        Set<String> aliases = allClassNames.get(expectedName);
         if (aliases == null) {
             String named = namedClasses.get(expectedName);
-            aliases = named == null ? null : classes.get(named);
+            aliases = named == null ? null : allClassNames.get(named);
         }
         if (aliases == null) {
             return actualName.equals(expectedName);
         }
-        for (String alias : aliases) {
-            if (actualName.equals(alias)) {
-                return true;
-            }
-        }
-        return false;
+        return aliases.contains(actualName);
     }
 
     public static List<String> memberNames(String ownerName, String name, boolean field) {
@@ -107,23 +108,27 @@ public final class RuntimeMappings {
                 Set.of(namedClasses.getOrDefault(internalOwner, internalOwner)));
         Map<String, List<String[]>> mappings = field ? fieldsByOwner : methodsByOwner;
         List<String[]> ownerMappings = new ArrayList<>();
-        Set<String> intermediaryNames = new LinkedHashSet<>();
+        Set<String> matchedOfficialNames = new LinkedHashSet<>();
         for (String owner : owners) {
             List<String[]> members = mappings.getOrDefault(owner, List.of());
             ownerMappings.addAll(members);
             for (String[] mapping : members) {
                 if (containsName(mapping, name)) {
-                    intermediaryNames.add(mapping[1]);
+                    // The official name is unique per member and is present in
+                    // both named rows; an intermediary name can be empty.
+                    matchedOfficialNames.add(mapping[1]);
                 }
             }
         }
         Set<String> names = new LinkedHashSet<>();
         for (String[] mapping : ownerMappings) {
-            if (!intermediaryNames.contains(mapping[1])) {
+            if (!matchedOfficialNames.contains(mapping[1])) {
                 continue;
             }
-            names.add(mapping[namespace]);
-            names.add(mapping[namespace == 0 ? 1 : 0]);
+            // Emit Yarn and Mojang names for the same member. The runtime uses
+            // one of them; trying both makes modules namespace-independent.
+            names.add(mapping[0]);
+            names.add(mapping[1]);
             names.add(mapping[2]);
         }
         names.add(name);
@@ -138,7 +143,10 @@ public final class RuntimeMappings {
         if (aliases == null) {
             return "";
         }
-        return aliases[namespace + 1];
+        // Namespace 1 is intermediary; namespace 0 is the named/official row.
+        // The alias at index 1 is the obfuscated name, which only exists in an
+        // obfuscated runtime.
+        return aliases[namespace == 1 ? 2 : 0];
     }
 
     private static void load() {
@@ -163,6 +171,8 @@ public final class RuntimeMappings {
                     namedClasses.put(parts[3], namedName);
                     classAliases.computeIfAbsent(parts[2], ignored -> new LinkedHashSet<>()).add(namedName);
                     classAliases.computeIfAbsent(parts[3], ignored -> new LinkedHashSet<>()).add(namedName);
+                    groupClasses.computeIfAbsent(parts[2] + "\u0000" + parts[3],
+                            ignored -> new ArrayList<>()).add(aliases);
                 } else if ((parts[0].equals("M") || parts[0].equals("F")) && parts.length == 5) {
                     Map<String, List<String[]>> ownerMappings = parts[0].equals("F")
                             ? fieldsByOwner : methodsByOwner;
@@ -172,6 +182,21 @@ public final class RuntimeMappings {
             }
         } catch (IOException error) {
             throw new ExceptionInInitializerError(error);
+        }
+        for (List<String[]> group : groupClasses.values()) {
+            Set<String> all = new LinkedHashSet<>();
+            Set<String> namedOwners = new LinkedHashSet<>();
+            for (String[] aliases : group) {
+                all.addAll(Arrays.asList(aliases));
+                namedOwners.add(aliases[0]);
+            }
+            for (String[] aliases : group) {
+                for (String alias : aliases) {
+                    allClassNames.computeIfAbsent(alias, ignored -> new LinkedHashSet<>()).addAll(all);
+                    classAliases.computeIfAbsent(alias, ignored -> new LinkedHashSet<>())
+                            .addAll(namedOwners);
+                }
+            }
         }
     }
 }

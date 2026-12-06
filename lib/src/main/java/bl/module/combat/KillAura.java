@@ -2,11 +2,15 @@ package bl.module.combat;
 
 import bl.Bl;
 import bl.event.events.AttackEvent;
+import bl.event.events.FrameEvent;
+import bl.mc.Interactions;
+import bl.mc.Packets;
 import bl.mc.Reflect;
 import bl.mc.Worlds;
 import bl.module.Category;
 import bl.module.Module;
 import bl.module.Setting;
+import bl.rotation.SmoothAim;
 import bl.util.TimerUtil;
 
 public final class KillAura extends Module {
@@ -25,6 +29,8 @@ public final class KillAura extends Module {
             java.util.List.of("Distance", "Angle", "Health")));
     private final Setting rotationMode = setting(Setting.enumeration("Rotation mode", "Smooth",
             java.util.List.of("Instant", "Smooth", "Snap")));
+    private final Setting turnSpeed = setting(Setting.integer("Turn speed", 900, 60, 7200,
+            () -> "Smooth".equals(rotationMode.getEnum())));
     private final Setting fieldOfView = setting(Setting.decimal("Field of view", 180.0, 30.0, 360.0));
     private final Setting sprintOnly = setting(Setting.bool("Only while sprinting", false));
     private final Setting players = setting(Setting.bool("Target players", false));
@@ -33,6 +39,8 @@ public final class KillAura extends Module {
     private final Setting scanInterval = setting(Setting.integer("Target scan interval", 3, 1, 10));
     private final Setting respectCooldown = setting(Setting.bool("Respect attack cooldown", true));
     private final Setting cooldown = setting(Setting.integer("Attack cooldown", 90, 0, 100));
+
+    private final SmoothAim smoothAim = new SmoothAim();
 
     private Object target;
     private int ticksUntilScan;
@@ -46,6 +54,11 @@ public final class KillAura extends Module {
                 timer.reset();
             }
         });
+        Bl.bus().subscribe(this, FrameEvent.class, event -> {
+            if (enabled) {
+                frame(event.nanos);
+            }
+        });
     }
 
     @Override
@@ -53,6 +66,7 @@ public final class KillAura extends Module {
         target = null;
         ticksUntilScan = 0;
         nextAttackDelay = 0;
+        smoothAim.reset();
         timer.reset();
     }
 
@@ -60,6 +74,7 @@ public final class KillAura extends Module {
     protected void onDisable() {
         target = null;
         ticksUntilScan = 0;
+        smoothAim.reset();
         rotations().reset();
     }
 
@@ -70,11 +85,6 @@ public final class KillAura extends Module {
 
     @Override
     protected void onTick() {
-        rotations().setMode(switch (rotationMode.getEnum()) {
-            case "Instant" -> bl.rotation.RotationManager.Mode.INSTANT;
-            case "Snap" -> bl.rotation.RotationManager.Mode.SNAP;
-            default -> bl.rotation.RotationManager.Mode.SMOOTH;
-        });
         Object screen = Reflect.fieldOfType(Reflect.instance(), "net/minecraft/client/gui/screens/Screen");
         if (screen != null) {
             clearTarget();
@@ -105,14 +115,17 @@ public final class KillAura extends Module {
             ticksUntilScan--;
         }
         if (target == null) {
+            smoothAim.reset();
             rotations().reset();
             return;
         }
 
         float[] angles = angles(player, target);
-        rotations().request(angles[0], angles[1]);
-
-        if (!rotations().isReady()) {
+        if (!"Smooth".equals(rotationMode.getEnum())) {
+            Reflect.applyRotation(angles[0], angles[1]);
+            smoothAim.reset();
+        }
+        if (!aimedAt(angles[0], angles[1])) {
             return;
         }
 
@@ -131,7 +144,36 @@ public final class KillAura extends Module {
     private void clearTarget() {
         target = null;
         ticksUntilScan = 0;
+        smoothAim.reset();
         rotations().reset();
+    }
+
+    /** Per-frame smooth path for Smooth mode; Instant and Snap stay tick-based. */
+    private void frame(long now) {
+        if (!"Smooth".equals(rotationMode.getEnum())) {
+            return;
+        }
+        if (AutoKbDisplace.INSTANCE != null && AutoKbDisplace.INSTANCE.isTurning()) {
+            smoothAim.reset();
+            return;
+        }
+        Object screen = Reflect.fieldOfType(Reflect.instance(), "net/minecraft/client/gui/screens/Screen");
+        if (screen != null) {
+            smoothAim.reset();
+            return;
+        }
+        Object player = Reflect.player();
+        if (player == null || target == null || !isValidTarget(player, target)) {
+            smoothAim.reset();
+            return;
+        }
+        float[] angles = angles(player, target);
+        smoothAim.toward(angles[0], angles[1], turnSpeed.getInt(), 1.0f, now);
+    }
+
+    private boolean aimedAt(float targetYaw, float targetPitch) {
+        return Math.abs(angleDelta(Reflect.yaw(), targetYaw)) <= 4.0
+                && Math.abs(targetPitch - Reflect.pitch()) <= 4.0;
     }
 
     private double effectiveRange() {
@@ -152,8 +194,20 @@ public final class KillAura extends Module {
     }
 
     private void attack(Object player, Object entity) {
-        Object gameMode = Reflect.fieldOfType(Reflect.instance(), "net/minecraft/client/multiplayer/MultiPlayerGameMode");
-        if (gameMode == null || !Reflect.invoke(gameMode, "attack", player, entity)) {
+        Object gameMode = Interactions.gameMode();
+        if (gameMode == null) {
+            throw new IllegalStateException("Could not attack the selected target");
+        }
+        // Use the patched entry point first so AutoKbDisplace can take the hit;
+        // fall back to the original copy if the patch did not install.
+        if (Reflect.invoke(gameMode, "attack", player, entity)) {
+            return;
+        }
+        if (Reflect.invoke(gameMode, "bald$originalAttack", player, entity)) {
+            return;
+        }
+        boolean sneaking = Boolean.TRUE.equals(Reflect.call(player, "isSneaking"));
+        if (!Packets.attackEntity(entity, sneaking)) {
             throw new IllegalStateException("Could not attack the selected target");
         }
     }
