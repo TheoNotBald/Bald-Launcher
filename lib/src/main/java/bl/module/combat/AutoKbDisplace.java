@@ -64,6 +64,8 @@ public final class AutoKbDisplace extends Module {
     private Object pendingTarget;
     private float aimYaw;
     private float aimPitch;
+    private float attackYaw;
+    private float attackPitch;
     private float sideYaw;
     private float animationFromYaw;
     private float animationToYaw;
@@ -72,6 +74,9 @@ public final class AutoKbDisplace extends Module {
     private float pathNoise;
     private float pitchNoise;
     private boolean bypass;
+    private boolean vanillaAttack;
+    private float vanillaAimYaw;
+    private float vanillaAimPitch;
 
     public AutoKbDisplace() {
         super("AutoKbDisplace", Category.COMBAT);
@@ -96,8 +101,14 @@ public final class AutoKbDisplace extends Module {
             // A click before the owed hit belongs to the same attack. Once the
             // hit has landed and only the return turn remains, let a new click
             // through instead of swallowing it; afterAttack will not snap the
-            // returning camera.
+            // returning camera. Let that click through, but remember the
+            // target-facing angle so afterAttack can send the rotation the
+            // deferred hitbox check needs.
             if (phase == Phase.REAL_BACK) {
+                float[] angles = targetAngles(player, target);
+                vanillaAimYaw = angles[0];
+                vanillaAimPitch = angles[1];
+                vanillaAttack = true;
                 return false;
             }
             // If the renamed original attack entry point is missing, the
@@ -115,6 +126,9 @@ public final class AutoKbDisplace extends Module {
         }
         aimYaw = Reflect.yaw();
         aimPitch = Reflect.pitch();
+        float[] attackAngles = targetAngles(player, target);
+        attackYaw = attackAngles[0];
+        attackPitch = attackAngles[1];
 
         if (PACKET.equals(mode.getEnum())) {
             // Send the side yaw only through the normal movement packet. The
@@ -139,6 +153,14 @@ public final class AutoKbDisplace extends Module {
      * the in-progress animation.
      */
     public void afterAttack(Object player) {
+        if (!vanillaAttack) {
+            return;
+        }
+        vanillaAttack = false;
+        // The click landed while the camera was still returning. The server
+        // used the side angle for knockback; give its deferred hitbox check
+        // the target-facing angle immediately afterwards.
+        sendServerAim(player, vanillaAimYaw, vanillaAimPitch);
     }
 
     /** True while Real mode owns the camera, so other aim modules do not fight it. */
@@ -157,11 +179,12 @@ public final class AutoKbDisplace extends Module {
         }
         switch (phase) {
             case PACKET -> {
-                // The previous movement packet carried the side yaw. Restore
-                // the target-facing look before the attack, then let the next
-                // movement packet carry it back.
-                Reflect.applyRotation(aimYaw, aimPitch);
+                // The previous movement packet carried the side yaw. Aim at the
+                // target for the attack, send the post-attack face update, then
+                // restore the player's original view.
+                Reflect.applyRotation(attackYaw, attackPitch);
                 executeDeferredAttack();
+                Reflect.applyRotation(aimYaw, aimPitch);
                 finish();
             }
             case REAL_ATTACK_WAIT -> {
@@ -176,7 +199,7 @@ public final class AutoKbDisplace extends Module {
                 // the final side yaw, so the server will use that angle for
                 // knockback. Aim client-side at the target for the hit check,
                 // then return to the side angle before this frame is drawn.
-                applyMouseTo(aimYaw, aimPitch);
+                applyMouseTo(attackYaw, attackPitch);
                 try {
                     executeDeferredAttack();
                 } finally {
@@ -303,6 +326,12 @@ public final class AutoKbDisplace extends Module {
         if (player == null || target == null || !enabled) {
             return false;
         }
+        // Recompute the face angle at the moment the hit actually goes out;
+        // the target may have moved during the turn animation.
+        float[] attackAngles = targetAngles(player, target);
+        attackYaw = attackAngles[0];
+        attackPitch = attackAngles[1];
+        Reflect.applyRotation(attackYaw, attackPitch);
         // Mace fall spoofing was skipped when the click was deferred; run it
         // now, after the previous movement packet, immediately before the hit.
         MaceKill maceKill = MaceKill.INSTANCE;
@@ -354,6 +383,11 @@ public final class AutoKbDisplace extends Module {
         if (!hit) {
             return false;
         }
+        // Grim evaluates the hitbox on the next movement update, using the
+        // rotation it has at that point. The attack used the side angle for
+        // knockback, so send the target-facing look now, before the normal
+        // tick packet puts the side angle back.
+        sendServerAim(player, attackYaw, attackPitch);
         // Vanilla cancels the click's planned attack but still lets MinecraftClient
         // send its swing before this deferred attack. Grim's PacketOrderB wants
         // the animation after the attack on 1.9+, so send it now, immediately
@@ -396,6 +430,7 @@ public final class AutoKbDisplace extends Module {
         animationStartNanos = 0L;
         animationDurationMs = 0.0f;
         bypass = false;
+        vanillaAttack = false;
     }
 
     private void restore() {
@@ -403,6 +438,30 @@ public final class AutoKbDisplace extends Module {
             Reflect.applyRotation(aimYaw, aimPitch);
         }
         finish();
+    }
+
+    private float[] targetAngles(Object player, Object target) {
+        if (player == null || target == null) {
+            return new float[] { aimYaw, aimPitch };
+        }
+        double x = Worlds.coordinate(target, "getX", "x");
+        double y = Interactions.eyeY(target);
+        double z = Worlds.coordinate(target, "getZ", "z");
+        return Interactions.anglesTo(player, x, y, z);
+    }
+
+    /**
+     * Sends a rotation-only update without changing the rendered camera. The
+     * server uses this for its deferred hitbox ray, while the attack itself
+     * has already used the side yaw for knockback.
+     */
+    private void sendServerAim(Object player, float yaw, float pitch) {
+        if (player == null) {
+            return;
+        }
+        Object collision = Reflect.getField(player, "horizontalCollision");
+        Packets.send(Packets.look(normalize(yaw), clampPitch(pitch),
+                Worlds.onGround(player), collision instanceof Boolean value && value));
     }
 
     private static float smoothStep(float value) {
