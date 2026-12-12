@@ -201,6 +201,22 @@ public final class Worlds {
         return Types.isInstanceOf(Reflect.call(state, "getBlock"), "net/minecraft/block/CobwebBlock");
     }
 
+    /** True for a still water source block, not flowing water or a waterlogged block. */
+    public static boolean waterSource(Object world, double x, double y, double z) {
+        Object state = blockState(world, x, y, z);
+        if (state == null) {
+            return false;
+        }
+        Object fluid = Reflect.call(state, "getFluidState");
+        Object still = fluid == null ? null : Reflect.call(fluid, "isStill");
+        if (!Boolean.TRUE.equals(still)) {
+            return false;
+        }
+        Object block = Reflect.call(state, "getBlock");
+        String id = block == null ? null : IconCatalog.idOf(IconCatalog.BLOCK, block);
+        return id != null && id.equals("minecraft:water");
+    }
+
     public static String displayName(Object entity) {
         Object name = Reflect.call(entity, "getName");
         Object text = name == null ? null : Reflect.call(name, "getString");

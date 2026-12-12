@@ -2,6 +2,7 @@ package bl.module.combat;
 
 import java.util.List;
 
+import bl.Bl;
 import bl.mc.Interactions;
 import bl.mc.Reflect;
 import bl.mc.Worlds;
@@ -16,6 +17,11 @@ import bl.module.Setting;
  * selected when it processes the attack, so sending a held-slot packet right
  * before the attack makes the swapped item's attributes apply to that hit. The
  * swap itself is a normal hotbar switch, not custom payload trickery.</p>
+ *
+ * <p>The key action is the manual version: press the configured key (or the
+ * hotbar key of Slot A) to move to Slot B without attacking. The same key can
+ * run a spear dash instead: select the spear, use it, then optionally swap
+ * back.</p>
  */
 public final class AttributeSwap extends Module {
 
@@ -32,8 +38,20 @@ public final class AttributeSwap extends Module {
             () -> swapBack.getBool()));
     private final Setting onlyWithWeapon = setting(Setting.bool("Only with a weapon", true));
 
+    private final Setting slotA = setting(Setting.integer("Slot A", 1, 1, 9));
+    private final Setting slotB = setting(Setting.integer("Slot B", 9, 1, 9));
+    private final Setting swapKey = setting(Setting.key("Swap key", 0));
+    private final Setting keyAction = setting(Setting.enumeration("Key action", "Swap slots",
+            List.of("Swap slots", "Spear dash")));
+    private final Setting slotKeyTrigger = setting(Setting.bool("Use Slot A key", false));
+    private final Setting restoreKeySwap = setting(Setting.bool("Restore key swap", false,
+            () -> "Swap slots".equals(keyAction.getEnum())));
+    private final Setting restoreDash = setting(Setting.bool("Restore after dash", true,
+            () -> "Spear dash".equals(keyAction.getEnum())));
+
     private int originalSlot = -1;
     private int ticksToRestore = -1;
+    private boolean slotAKeyDown;
 
     public AttributeSwap() {
         super("AttributeSwap", Category.COMBAT);
@@ -71,17 +89,24 @@ public final class AttributeSwap extends Module {
     }
 
     @Override
+    public boolean onKeyPressed(int key) {
+        if (!enabled || key == 0 || key != swapKey.getInt()) {
+            return false;
+        }
+        return runKeyAction();
+    }
+
+    @Override
     protected void onTick() {
+        pollSlotKey();
         if (originalSlot < 0) {
             return;
         }
-        if (!swapBack.getBool()) {
-            // The swap is meant to stay; do not pull the item out later.
-            originalSlot = -1;
-            ticksToRestore = -1;
-            return;
-        }
         if (ticksToRestore < 0) {
+            if (!swapBack.getBool()) {
+                // The attack swap is meant to stay.
+                originalSlot = -1;
+            }
             return;
         }
         if (ticksToRestore-- <= 0) {
@@ -92,6 +117,95 @@ public final class AttributeSwap extends Module {
     @Override
     protected void onDisable() {
         restore(Reflect.player());
+        slotAKeyDown = false;
+    }
+
+    /**
+     * Runs after the vanilla tick so the hotbar key has already selected Slot
+     * A; the swap to Slot B then wins for the rest of the tick.
+     */
+    @Override
+    protected boolean runsAfterVanillaTick() {
+        return true;
+    }
+
+    /**
+     * Pressing the hotbar key of Slot A moves the selection to Slot B. The
+     * vanilla key press selects Slot A first, so the swap always ends on B.
+     */
+    private void pollSlotKey() {
+        if (!enabled || !slotKeyTrigger.getBool() || Interactions.screenOpen()) {
+            slotAKeyDown = false;
+            return;
+        }
+        int glfwKey = 49 + slotA.getInt() - 1;
+        boolean down = Bl.isPhysicalKeyDown(glfwKey);
+        if (down && !slotAKeyDown) {
+            Object player = Reflect.player();
+            if (player != null) {
+                int current = Interactions.selectedSlot(player);
+                // Always finish on Slot B. Vanilla selects Slot A later in the
+                // same tick, so the old selection must not toggle the result.
+                moveTo(player, keyTarget(current, slotA.getInt(), slotB.getInt(), false),
+                        restoreKeySwap.getBool());
+            }
+        }
+        slotAKeyDown = down;
+    }
+
+    private boolean runKeyAction() {
+        Object player = Reflect.player();
+        if (player == null) {
+            return false;
+        }
+        if (!"Swap slots".equals(keyAction.getEnum())) {
+            return dash(player);
+        }
+        int current = Interactions.selectedSlot(player);
+        int target = keyTarget(current, slotA.getInt(), slotB.getInt(), true);
+        return moveTo(player, target, restoreKeySwap.getBool());
+    }
+
+    private boolean moveTo(Object player, int slot, boolean restoreAfter) {
+        if (slot < 0 || slot == Interactions.selectedSlot(player)) {
+            return false;
+        }
+        if (originalSlot >= 0) {
+            restore(player);
+        }
+        int current = Interactions.selectedSlot(player);
+        if (!Interactions.selectSlot(player, slot)) {
+            return false;
+        }
+        if (restoreAfter) {
+            originalSlot = current;
+            ticksToRestore = swapBackDelay.getInt();
+        }
+        return true;
+    }
+
+    private boolean dash(Object player) {
+        Object gameMode = Interactions.gameMode();
+        int spear = Interactions.findHotbarSuffix(player, "_spear");
+        if (gameMode == null || spear < 0) {
+            return false;
+        }
+        if (originalSlot >= 0) {
+            restore(player);
+        }
+        int current = Interactions.selectedSlot(player);
+        if (!Interactions.selectSlot(player, spear)) {
+            return false;
+        }
+        if (!Interactions.useItem(player, gameMode)) {
+            return false;
+        }
+        Worlds.swingMainHand(player);
+        if (restoreDash.getBool()) {
+            originalSlot = current;
+            ticksToRestore = swapBackDelay.getInt();
+        }
+        return true;
     }
 
     private int desiredSlot(Object player, Object target, int current) {
@@ -121,6 +235,16 @@ public final class AttributeSwap extends Module {
         if (slot >= 0 && player != null) {
             Interactions.selectSlot(player, slot);
         }
+    }
+
+    /** Hotbar settings are one-based; the selected slot is zero-based. */
+    static int keyTarget(int current, int slotA, int slotB, boolean toggles) {
+        int from = slotA - 1;
+        int to = slotB - 1;
+        if (!toggles || current != to) {
+            return to;
+        }
+        return from;
     }
 
     private static boolean isWeapon(String id) {

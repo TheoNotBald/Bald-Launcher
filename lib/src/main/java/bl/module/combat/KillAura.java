@@ -29,8 +29,7 @@ public final class KillAura extends Module {
             java.util.List.of("Distance", "Angle", "Health")));
     private final Setting rotationMode = setting(Setting.enumeration("Rotation mode", "Smooth",
             java.util.List.of("Instant", "Smooth", "Snap")));
-    private final Setting turnSpeed = setting(Setting.integer("Turn speed", 900, 60, 7200,
-            () -> "Smooth".equals(rotationMode.getEnum())));
+    private final Setting turnSpeed = setting(Setting.integer("Turn speed", 900, 60, 7200));
     private final Setting fieldOfView = setting(Setting.decimal("Field of view", 180.0, 30.0, 360.0));
     private final Setting sprintOnly = setting(Setting.bool("Only while sprinting", false));
     private final Setting players = setting(Setting.bool("Target players", false));
@@ -121,10 +120,9 @@ public final class KillAura extends Module {
         }
 
         float[] angles = angles(player, target);
-        if (!"Smooth".equals(rotationMode.getEnum())) {
-            Reflect.applyRotation(angles[0], angles[1]);
-            smoothAim.reset();
-        }
+        // Every mode turns through the per-frame mouse path. Snapping the whole
+        // angle here is what made Instant look like the screen teleporting; the
+        // frame loop below moves the camera and the hit waits until it arrives.
         if (!aimedAt(angles[0], angles[1])) {
             return;
         }
@@ -148,11 +146,12 @@ public final class KillAura extends Module {
         rotations().reset();
     }
 
-    /** Per-frame smooth path for Smooth mode; Instant and Snap stay tick-based. */
+    /**
+     * Per-frame smooth path shared by every rotation mode. Instant and Snap
+     * only change how quickly the last few degrees are covered; SmoothAim's
+     * per-frame step cap keeps all three continuous.
+     */
     private void frame(long now) {
-        if (!"Smooth".equals(rotationMode.getEnum())) {
-            return;
-        }
         if (AutoKbDisplace.INSTANCE != null && AutoKbDisplace.INSTANCE.isTurning()) {
             smoothAim.reset();
             return;
@@ -168,7 +167,12 @@ public final class KillAura extends Module {
             return;
         }
         float[] angles = angles(player, target);
-        smoothAim.toward(angles[0], angles[1], turnSpeed.getInt(), 1.0f, now);
+        float response = switch (rotationMode.getEnum()) {
+            case "Instant" -> 0.85f;
+            case "Snap" -> 0.55f;
+            default -> 0.30f;
+        };
+        smoothAim.toward(angles[0], angles[1], turnSpeed.getInt(), response, now);
     }
 
     private boolean aimedAt(float targetYaw, float targetPitch) {

@@ -3,12 +3,12 @@ package bl.module.player;
 import bl.mc.Reflect;
 import bl.mc.Types;
 
-final class InventoryActions {
+public final class InventoryActions {
 
     private InventoryActions() {
     }
 
-    static boolean click(Object player, int slot, int button, String clickTypeName) {
+    public static boolean click(Object player, int slot, int button, String clickTypeName) {
         Object menu = Reflect.getField(player, "containerMenu");
         Object menuId = Reflect.getField(menu, "syncId");
         if (!(menuId instanceof Number)) {
@@ -23,7 +23,7 @@ final class InventoryActions {
         return Reflect.invoke(gameMode, "handleInventoryMouseClick", id.intValue(), slot, button, clickType, player);
     }
 
-    static int menuSlotForInventoryIndex(int inventoryIndex) {
+    public static int menuSlotForInventoryIndex(int inventoryIndex) {
         return inventoryIndex < 9 ? inventoryIndex + 36 : inventoryIndex;
     }
 }

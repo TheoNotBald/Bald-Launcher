@@ -9,9 +9,12 @@ import bl.module.Module;
 import bl.module.Setting;
 
 /**
- * Attacks end crystals the moment they are in reach and removes the local
- * right-click delay, so a placed crystal can be detonated on the next tick
- * instead of waiting for the vanilla use cooldown.
+ * Attacks end crystals the moment they are in reach.
+ *
+ * <p>It does not touch the local right-click delay anymore. That delay is the
+ * block-placement cooldown; clearing it every tick made normal block placement
+ * look like fast place while crystal aura was on. Crystal placement itself goes
+ * through the game-mode use call and never needs that delay cleared.</p>
  */
 public final class CrystalOptimizer extends Module {
 
@@ -20,7 +23,6 @@ public final class CrystalOptimizer extends Module {
     private final Setting range = setting(Setting.decimal("Range", 4.5, 2.0, 6.0));
     private final Setting cps = setting(Setting.integer("CPS", 20, 1, 20));
     private final Setting rotate = setting(Setting.bool("Rotate", true));
-    private final Setting clearPlaceDelay = setting(Setting.bool("Clear place delay", true));
 
     private long nextAttack;
 
@@ -43,10 +45,6 @@ public final class CrystalOptimizer extends Module {
         }
         if (Reflect.fieldOfType(minecraft, "net/minecraft/client/gui/screens/Screen") != null) {
             return;
-        }
-        if (clearPlaceDelay.getBool()
-                && !Reflect.setField(minecraft, "itemUseCooldown", 0)) {
-            Reflect.setField(minecraft, "rightClickDelay", 0);
         }
         long now = System.currentTimeMillis();
         if (now < nextAttack) {

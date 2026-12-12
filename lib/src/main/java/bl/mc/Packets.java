@@ -95,6 +95,29 @@ public final class Packets {
         return send(packet);
     }
 
+    /**
+     * Sends a sprint command immediately. The client normally sends it at the
+     * end of the tick, after an attack, so a deferred hit needs this to reach
+     * the server first.
+     */
+    public static boolean sprint(boolean start) {
+        Object player = Reflect.player();
+        Class<?> modeType = Types.find(
+                "net/minecraft/network/packet/c2s/play/ClientCommandC2SPacket$Mode");
+        Class<?> entityType = Types.find("net/minecraft/world/entity/Entity");
+        if (player == null || modeType == null || entityType == null) {
+            return false;
+        }
+        Object mode = Reflect.call(modeType, "valueOf",
+                start ? "START_SPRINTING" : "STOP_SPRINTING");
+        if (mode == null) {
+            return false;
+        }
+        Object packet = construct("net/minecraft/network/packet/c2s/play/ClientCommandC2SPacket",
+                new Class<?>[] { entityType, modeType }, player, mode);
+        return send(packet);
+    }
+
     /** Tells the server which hotbar slot the client switched to. */
     public static Object heldSlot(int slot) {
         return construct("net/minecraft/network/packet/c2s/play/UpdateSelectedSlotC2SPacket",

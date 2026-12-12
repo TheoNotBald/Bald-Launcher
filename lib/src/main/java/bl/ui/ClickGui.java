@@ -172,10 +172,17 @@ public final class ClickGui {
             return false;
         }
         try {
-            if (Reflect.fieldOfType(minecraft, "net/minecraft/client/gui/screens/Overlay") != null) {
+            if (isTransientScreen(currentScreen())) {
                 return true;
             }
-            if (isTransientScreen(currentScreen())) {
+            // A screen only pauses an integrated server. On a remote server
+            // the world keeps ticking whatever the client draws, so the join
+            // overlay that can linger after a multiplayer connect must not
+            // keep the dashboard shut for the whole session.
+            if (!Boolean.TRUE.equals(Reflect.call(minecraft, "isInSingleplayer"))) {
+                return false;
+            }
+            if (Reflect.fieldOfType(minecraft, "net/minecraft/client/gui/screens/Overlay") != null) {
                 return true;
             }
             // The first second after a world object appears is the hand-off
@@ -1706,8 +1713,24 @@ public final class ClickGui {
                         && !Modifier.isStatic(method.getModifiers())
                         && !Modifier.isPrivate(method.getModifiers())
                         && !Modifier.isFinal(method.getModifiers()));
+        // 1.21.11 also has a no-argument blur() and a separate background pass;
+        // either one can leave the blurred world behind the dashboard.
+        Method plainBlur = findOptionalScreenMethod(screenType, "blur",
+                method -> method.getReturnType() == void.class && method.getParameterCount() == 0
+                        && !Modifier.isStatic(method.getModifiers())
+                        && !Modifier.isFinal(method.getModifiers()));
+        Method backgroundMethod = findOptionalScreenMethod(screenType, "renderBackground",
+                method -> method.getReturnType() == void.class && method.getParameterCount() == 4
+                        && method.getParameterTypes()[0] == graphicsType
+                        && method.getParameterTypes()[1] == int.class
+                        && method.getParameterTypes()[2] == int.class
+                        && method.getParameterTypes()[3] == float.class
+                        && !Modifier.isStatic(method.getModifiers())
+                        && !Modifier.isFinal(method.getModifiers()));
         AgentLog.info("[Bald Agent] Dashboard blur suppression: "
-                + (blurMethod != null ? "applied" : "not available in this runtime"));
+                + (blurMethod != null ? "applyBlur" : "-") + "/"
+                + (plainBlur != null ? "blur" : "-") + "/"
+                + (backgroundMethod != null ? "background" : "-"));
         fontField = findFontField(screenType, graphicsType);
         Method mouseClicked = findScreenMethod(screenType, "mouseClicked",
                 method -> method.getReturnType() == boolean.class && method.getParameterCount() == 2
@@ -1770,6 +1793,8 @@ public final class ClickGui {
         addConstructor(writer, menuInternal, screenInternal, componentDescriptor, literal);
         addRender(writer, screenInternal, renderMethod);
         addBlurOverride(writer, blurMethod);
+        addNoArgNoOp(writer, plainBlur);
+        addBackgroundOverride(writer, backgroundMethod);
         addPauseOverride(writer, pauseMethod);
         addMouseClicked(writer, mouseClicked);
         addMouseDragged(writer, mouseDragged);
@@ -1845,6 +1870,31 @@ public final class ClickGui {
         }
         var method = writer.visitMethod(Opcodes.ACC_PUBLIC, blur.getName(),
                 Type.getMethodDescriptor(blur), null, null);
+        method.visitCode();
+        method.visitInsn(Opcodes.RETURN);
+        method.visitMaxs(0, 0);
+        method.visitEnd();
+    }
+
+    /** Draws no vanilla background, so no blur and no darkening reach the frame. */
+    private static void addBackgroundOverride(ClassWriter writer, Method background) {
+        if (background == null) {
+            return;
+        }
+        var method = writer.visitMethod(Opcodes.ACC_PUBLIC, background.getName(),
+                Type.getMethodDescriptor(background), null, null);
+        method.visitCode();
+        method.visitInsn(Opcodes.RETURN);
+        method.visitMaxs(0, 0);
+        method.visitEnd();
+    }
+
+    /** Replaces a no-argument void method with an empty body. */
+    private static void addNoArgNoOp(ClassWriter writer, Method target) {
+        if (target == null) {
+            return;
+        }
+        var method = writer.visitMethod(Opcodes.ACC_PUBLIC, target.getName(), "()V", null, null);
         method.visitCode();
         method.visitInsn(Opcodes.RETURN);
         method.visitMaxs(0, 0);

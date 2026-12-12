@@ -10,9 +10,15 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
 
 import com.mojang.brigadier.CommandDispatcher;
-import com.mojang.brigadier.builder.LiteralArgumentBuilder;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.builder.RequiredArgumentBuilder;
+import com.mojang.brigadier.context.CommandContext;
+import com.mojang.brigadier.suggestion.Suggestions;
+import com.mojang.brigadier.suggestion.SuggestionsBuilder;
+import com.mojang.brigadier.tree.LiteralCommandNode;
 import com.mojang.brigadier.tree.RootCommandNode;
 
 import bl.mc.Packets;
@@ -257,11 +263,7 @@ public final class ClientCommands {
             CommandDispatcher<Object> commands = (CommandDispatcher<Object>) dispatcher;
             RootCommandNode<Object> root = commands.getRoot();
             if (root.getChild(NAME) == null) {
-                LiteralArgumentBuilder<Object> node = LiteralArgumentBuilder.literal(NAME);
-                for (String name : SUGGESTIONS) {
-                    node.then(LiteralArgumentBuilder.literal(name));
-                }
-                root.addChild(node.build());
+                root.addChild(new BaldCommandNode());
             }
             installedPlayer = player;
             installedDispatcher = dispatcher;
@@ -269,6 +271,58 @@ public final class ClientCommands {
             // A different brigadier shape must never break the client; fall back
             // to typing the command out in full.
             commandEntryUnavailable = true;
+        }
+    }
+
+    /**
+     * The /baldclient root node. A plain literal node only suggests its
+     * children after a space; this one also suggests the subcommands while the
+     * player is still typing the root word, so the list never falls back to
+     * the server's ban-ip/banlist entries.
+     */
+    private static final class BaldCommandNode extends LiteralCommandNode<Object> {
+
+        BaldCommandNode() {
+            super(NAME, null, source -> true, null, null, false);
+            // The argument child lets the parser continue after the space and
+            // supplies the same subcommands for the /baldclient <prefix> form.
+            RequiredArgumentBuilder<Object, String> sub = RequiredArgumentBuilder.argument(
+                    "sub", StringArgumentType.word());
+            sub.suggests((context, builder) -> {
+                String remaining = builder.getRemainingLowerCase();
+                for (String name : SUGGESTIONS) {
+                    if (name.startsWith(remaining)) {
+                        builder.suggest(name);
+                    }
+                }
+                return builder.buildFuture();
+            });
+            addChild(sub.build());
+        }
+
+        @Override
+        public CompletableFuture<Suggestions> listSuggestions(CommandContext<Object> context,
+                SuggestionsBuilder builder) {
+            String remaining = builder.getRemainingLowerCase();
+            SuggestionsBuilder target = builder;
+            boolean noSpace = remaining.startsWith(NAME);
+            if (noSpace) {
+                remaining = remaining.substring(NAME.length());
+                int offset = NAME.length();
+                if (remaining.startsWith(" ")) {
+                    remaining = remaining.substring(1);
+                    offset++;
+                }
+                target = new SuggestionsBuilder(builder.getInput(), builder.getStart() + offset);
+            }
+            for (String name : SUGGESTIONS) {
+                if (name.startsWith(remaining)) {
+                    // Without a space yet, add one so the picked subcommand
+                    // becomes /baldclient help, not /baldclienthelp.
+                    target.suggest(noSpace ? " " + name : name);
+                }
+            }
+            return target.buildFuture();
         }
     }
 

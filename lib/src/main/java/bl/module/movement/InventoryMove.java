@@ -5,6 +5,7 @@ import java.util.List;
 
 import bl.Bl;
 import bl.mc.Reflect;
+import bl.mc.Types;
 import bl.module.Category;
 import bl.module.Module;
 import bl.module.Setting;
@@ -36,7 +37,10 @@ public final class InventoryMove extends Module {
     protected void onTick() {
         Object minecraft = Reflect.instance();
         Object currentOptions = minecraft == null ? null : Reflect.getField(minecraft, "options");
-        Object screen = minecraft == null ? null : Reflect.getField(minecraft, "currentScreen");
+        // The runtime has a Screen-typed field, but its name is not the Yarn
+        // name, so a name lookup can miss it. Resolve it by type instead.
+        Object screen = minecraft == null ? null
+                : Reflect.fieldOfType(minecraft, "net/minecraft/client/gui/screens/Screen");
         if (screen == null || !isContainerScreen(screen)) {
             if (active) {
                 restore();
@@ -45,7 +49,8 @@ public final class InventoryMove extends Module {
             options = null;
             return;
         }
-        if (Reflect.player() == null || currentOptions == null) {
+        Object player = Reflect.player();
+        if (player == null || currentOptions == null) {
             return;
         }
         active = true;
@@ -58,6 +63,21 @@ public final class InventoryMove extends Module {
         apply("jumpKey", "keyJump", jump.getBool());
         apply("sneakKey", "keyShift", sneak.getBool());
         apply("sprintKey", "keySprint", sprint.getBool());
+        // 1.21.11 only ticks KeyboardInput while no screen owns the keyboard,
+        // so pressing the bindings alone leaves the movement vector at zero.
+        // Ticking the input here rebuilds the vector from the bindings that
+        // this module just pressed.
+        Object input = Reflect.getField(player, "input");
+        if (input != null) {
+            Reflect.invoke(input, "tick");
+        }
+        if (sprint.getBool() && forwardDown()) {
+            Reflect.invoke(player, "setSprinting", true);
+        }
+    }
+
+    private static boolean forwardDown() {
+        return Bl.isPhysicalKeyDown(87);
     }
 
     @Override
@@ -105,9 +125,11 @@ public final class InventoryMove extends Module {
     }
 
     private static boolean isContainerScreen(Object screen) {
+        // The live class is obfuscated (class_465 on Fabric), so a simple-name
+        // check never matched and the module stayed inactive. Ask the mapping
+        // table what the class really is instead.
         for (Class<?> type = screen.getClass(); type != null; type = type.getSuperclass()) {
-            String name = type.getSimpleName();
-            if (name.contains("HandledScreen") || name.contains("ContainerScreen")) {
+            if (Types.matches(type, "net/minecraft/client/gui/screen/ingame/HandledScreen")) {
                 return true;
             }
         }

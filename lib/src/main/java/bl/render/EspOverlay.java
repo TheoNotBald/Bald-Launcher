@@ -46,6 +46,10 @@ public final class EspOverlay {
     private volatile long snapshotStamp;
     private volatile GuiSnapshot gui = null;
     private volatile long guiStamp = 0L;
+    private volatile GuiSnapshot hud = null;
+    private volatile long hudStamp = 0L;
+    private volatile GuiSnapshot completions = null;
+    private volatile long completionsStamp = 0L;
     private volatile boolean enabled = true;
     private volatile boolean running;
     private volatile boolean ready;
@@ -215,6 +219,18 @@ public final class EspOverlay {
         guiStamp = System.nanoTime();
     }
 
+    /** Draws a HUD display list over the world/ESP, without opening a screen. */
+    public void submitHud(GuiSnapshot snapshot) {
+        hud = snapshot == null || snapshot.isEmpty() ? null : snapshot;
+        hudStamp = System.nanoTime();
+    }
+
+    /** Draws the chat command list in the overlay, outside every capture. */
+    public void submitCompletions(GuiSnapshot snapshot) {
+        completions = snapshot == null || snapshot.isEmpty() ? null : snapshot;
+        completionsStamp = System.nanoTime();
+    }
+
     public void attachGameWindow(long handle) {
         if (handle != 0L) {
             gameWindow = handle;
@@ -300,6 +316,8 @@ public final class EspOverlay {
         running = false;
         pending = EspSnapshot.EMPTY;
         gui = null;
+        hud = null;
+        completions = null;
         guiShowing = false;
         Thread worker = thread;
         thread = null;
@@ -358,6 +376,8 @@ public final class EspOverlay {
         }
         EspSnapshot snapshot = pending;
         GuiSnapshot guiSnapshot = gui;
+        GuiSnapshot hudSnapshot = hud;
+        GuiSnapshot completionsSnapshot = completions;
         long stampNow = System.nanoTime();
         // A screen that closes without going through Bl.closeMenu would otherwise
         // leave its last frame on the desktop, so the snapshot has to stay fresh.
@@ -367,7 +387,11 @@ public final class EspOverlay {
         // expired instead of staying on screen over the title screen.
         boolean worldMode = !guiMode && snapshot != null && !snapshot.isEmpty()
                 && stampNow - snapshotStamp < SNAPSHOT_STALE_NANOS;
-        if (!guiMode && !worldMode) {
+        boolean hudMode = !guiMode && hudSnapshot != null
+                && stampNow - hudStamp < 400_000_000L;
+        boolean completionsMode = !guiMode && completionsSnapshot != null
+                && stampNow - completionsStamp < 400_000_000L;
+        if (!guiMode && !worldMode && !hudMode && !completionsMode) {
             hide();
             showGraceNanos = 0L;
             return 4;
@@ -452,6 +476,7 @@ public final class EspOverlay {
         // that has not changed is pure desktop-compositor work, and it was what
         // kept the window manager busy while the player stood still.
         long signature = signatureOf(snapshot, guiSnapshot, guiMode,
+                hudSnapshot, hudMode, completionsSnapshot, completionsMode,
                 gameX, gameY, gameWidth, gameHeight);
         if (!repaintNeeded && shown && signature == lastSignature) {
             touch(now, guiMode);
@@ -466,7 +491,17 @@ public final class EspOverlay {
         if (guiMode) {
             paintBands(target -> paintGui(target, guiSnapshot, gameWidth, gameHeight));
         } else {
-            paintBands(target -> paintEsp(target, snapshot, gameWidth, gameHeight));
+            paintBands(target -> {
+                if (worldMode) {
+                    paintEsp(target, snapshot, gameWidth, gameHeight);
+                }
+                if (hudMode) {
+                    paintGui(target, hudSnapshot, gameWidth, gameHeight);
+                }
+                if (completionsMode) {
+                    paintGui(target, completionsSnapshot, gameWidth, gameHeight);
+                }
+            });
         }
         boolean painted = layered.present(canvas.pixels());
         guiShowing = guiMode && painted;
@@ -646,6 +681,8 @@ public final class EspOverlay {
      * it cost the game frames for nothing.
      */
     private long signatureOf(EspSnapshot snapshot, GuiSnapshot guiSnapshot, boolean guiMode,
+            GuiSnapshot hudSnapshot, boolean hudMode,
+            GuiSnapshot completionsSnapshot, boolean completionsMode,
             int x, int y, int width, int height) {
         long hash = HASH_SEED;
         hash = mix(hash, x);
@@ -654,35 +691,7 @@ public final class EspOverlay {
         hash = mix(hash, height);
         hash = mix(hash, guiMode ? 1 : 2);
         if (guiMode) {
-            hash = mix(hash, guiSnapshot.width);
-            hash = mix(hash, guiSnapshot.height);
-            hash = mix(hash, guiSnapshot.primitives.length);
-            for (GuiSnapshot.Primitive primitive : guiSnapshot.primitives) {
-                hash = mix(hash, Float.floatToIntBits(primitive.clipX0()));
-                hash = mix(hash, Float.floatToIntBits(primitive.clipY0()));
-                hash = mix(hash, Float.floatToIntBits(primitive.clipX1()));
-                hash = mix(hash, Float.floatToIntBits(primitive.clipY1()));
-                if (primitive instanceof GuiSnapshot.Rect rect) {
-                    hash = mix(hash, Float.floatToIntBits(rect.x0()));
-                    hash = mix(hash, Float.floatToIntBits(rect.y0()));
-                    hash = mix(hash, Float.floatToIntBits(rect.x1()));
-                    hash = mix(hash, Float.floatToIntBits(rect.y1()));
-                    hash = mix(hash, rect.top());
-                    hash = mix(hash, rect.bottom());
-                } else if (primitive instanceof GuiSnapshot.Text text) {
-                    hash = mix(hash, Float.floatToIntBits(text.x()));
-                    hash = mix(hash, Float.floatToIntBits(text.y()));
-                    hash = mix(hash, Float.floatToIntBits(text.scale()));
-                    hash = mix(hash, text.color());
-                    hash = mix(hash, text.value().hashCode());
-                } else if (primitive instanceof GuiSnapshot.Icon icon) {
-                    hash = mix(hash, Float.floatToIntBits(icon.x()));
-                    hash = mix(hash, Float.floatToIntBits(icon.y()));
-                    hash = mix(hash, Float.floatToIntBits(icon.size()));
-                    hash = mix(hash, icon.key().hashCode());
-                }
-            }
-            return hash;
+            return hashGui(hash, guiSnapshot);
         }
         hash = mix(hash, snapshot.width);
         hash = mix(hash, snapshot.height);
@@ -698,6 +707,44 @@ public final class EspOverlay {
             hash = mix(hash, label.color());
             hash = mix(hash, label.background());
             hash = mix(hash, label.text().hashCode());
+        }
+        if (hudMode) {
+            hash = hashGui(hash, hudSnapshot);
+        }
+        if (completionsMode) {
+            hash = hashGui(hash, completionsSnapshot);
+        }
+        return hash;
+    }
+
+    private static long hashGui(long hash, GuiSnapshot snapshot) {
+        hash = mix(hash, snapshot.width);
+        hash = mix(hash, snapshot.height);
+        hash = mix(hash, snapshot.primitives.length);
+        for (GuiSnapshot.Primitive primitive : snapshot.primitives) {
+            hash = mix(hash, Float.floatToIntBits(primitive.clipX0()));
+            hash = mix(hash, Float.floatToIntBits(primitive.clipY0()));
+            hash = mix(hash, Float.floatToIntBits(primitive.clipX1()));
+            hash = mix(hash, Float.floatToIntBits(primitive.clipY1()));
+            if (primitive instanceof GuiSnapshot.Rect rect) {
+                hash = mix(hash, Float.floatToIntBits(rect.x0()));
+                hash = mix(hash, Float.floatToIntBits(rect.y0()));
+                hash = mix(hash, Float.floatToIntBits(rect.x1()));
+                hash = mix(hash, Float.floatToIntBits(rect.y1()));
+                hash = mix(hash, rect.top());
+                hash = mix(hash, rect.bottom());
+            } else if (primitive instanceof GuiSnapshot.Text text) {
+                hash = mix(hash, Float.floatToIntBits(text.x()));
+                hash = mix(hash, Float.floatToIntBits(text.y()));
+                hash = mix(hash, Float.floatToIntBits(text.scale()));
+                hash = mix(hash, text.color());
+                hash = mix(hash, text.value().hashCode());
+            } else if (primitive instanceof GuiSnapshot.Icon icon) {
+                hash = mix(hash, Float.floatToIntBits(icon.x()));
+                hash = mix(hash, Float.floatToIntBits(icon.y()));
+                hash = mix(hash, Float.floatToIntBits(icon.size()));
+                hash = mix(hash, icon.key().hashCode());
+            }
         }
         return hash;
     }

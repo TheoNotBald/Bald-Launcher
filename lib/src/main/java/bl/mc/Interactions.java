@@ -122,6 +122,73 @@ public final class Interactions {
                 || Reflect.invoke(gameMode, "interactBlock", player, hand, hit);
     }
 
+    /**
+     * Right-clicks the held item. The use packet carries the player's current
+     * rotation, so a silent module only has to set the rotation for the call and
+     * restore it afterwards.
+     */
+    public static boolean useItem(Object player, Object gameMode) {
+        if (player == null || gameMode == null) {
+            return false;
+        }
+        Object hand = hand();
+        if (hand == null) {
+            return false;
+        }
+        return Reflect.invoke(gameMode, "interactItem", player, hand)
+                || Reflect.invoke(gameMode, "useItem", player, hand);
+    }
+
+    /** Starts a vanilla block break and returns whether the game accepted it. */
+    public static boolean startBreak(Object gameMode, int x, int y, int z, String face) {
+        Object pos = blockPos(x, y, z);
+        Object direction = direction(face);
+        if (gameMode == null || pos == null || direction == null) {
+            return false;
+        }
+        Object started = Reflect.call(gameMode, "attackBlock", pos, direction);
+        return started instanceof Boolean value && value;
+    }
+
+    /** Advances the current vanilla block break by one tick. */
+    public static boolean continueBreak(Object gameMode, int x, int y, int z, String face) {
+        Object pos = blockPos(x, y, z);
+        Object direction = direction(face);
+        if (gameMode == null || pos == null || direction == null) {
+            return false;
+        }
+        Object progressed = Reflect.call(gameMode, "updateBlockBreakingProgress", pos, direction);
+        return progressed instanceof Boolean value && value;
+    }
+
+    /** Aborts a vanilla block break so the next target can start cleanly. */
+    public static void cancelBreak(Object gameMode) {
+        if (gameMode != null) {
+            Reflect.invoke(gameMode, "cancelBlockBreaking");
+        }
+    }
+
+    /** The block face that points from a block toward the player's eyes. */
+    public static String faceToward(Object player, int x, int y, int z) {
+        double dx = Worlds.coordinate(player, "getX", "x") - (x + 0.5);
+        double dy = eyeY(player) - (y + 0.5);
+        double dz = Worlds.coordinate(player, "getZ", "z") - (z + 0.5);
+        if (Math.abs(dy) > Math.max(Math.abs(dx), Math.abs(dz))) {
+            return dy >= 0.0 ? "UP" : "DOWN";
+        }
+        if (Math.abs(dx) > Math.abs(dz)) {
+            return dx >= 0.0 ? "EAST" : "WEST";
+        }
+        return dz >= 0.0 ? "SOUTH" : "NORTH";
+    }
+
+    /** True while any vanilla screen (inventory, chest, chat) is open. */
+    public static boolean screenOpen() {
+        Object minecraft = Reflect.instance();
+        return minecraft != null
+                && Reflect.fieldOfType(minecraft, "net/minecraft/client/gui/screens/Screen") != null;
+    }
+
     public static int selectedSlot(Object player) {
         Object inventory = Reflect.call(player, "getInventory");
         Object value = Reflect.call(inventory, "getSelectedSlot");
@@ -317,6 +384,14 @@ public final class Interactions {
 
     public static double distanceToBlock(Object from, int x, int y, int z) {
         return distance(from, x + 0.5, y + 0.5, z + 0.5);
+    }
+
+    /** Distance from the player's eyes to a block centre, the reach the game uses. */
+    public static double eyeDistanceToBlock(Object player, int x, int y, int z) {
+        double dx = x + 0.5 - Worlds.coordinate(player, "getX", "x");
+        double dy = y + 0.5 - eyeY(player);
+        double dz = z + 0.5 - Worlds.coordinate(player, "getZ", "z");
+        return Math.sqrt(dx * dx + dy * dy + dz * dz);
     }
 
     public static String dimension(Object world) {

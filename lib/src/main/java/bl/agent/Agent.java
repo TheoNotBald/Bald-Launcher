@@ -5,6 +5,8 @@ import bl.AgentLog;
 import java.lang.instrument.Instrumentation;
 
 import bl.agent.hook.AttackHook;
+import bl.agent.hook.BlockBreakingHook;
+import bl.agent.hook.CameraUpdateHook;
 import bl.agent.hook.ChatCommandHook;
 import bl.agent.hook.CriticalAttackHook;
 import bl.agent.hook.EyeHeightHook;
@@ -13,6 +15,7 @@ import bl.agent.hook.GetBlockStateHook;
 import bl.agent.hook.HitboxHook;
 import bl.agent.hook.KeepAliveHook;
 import bl.agent.hook.KeyboardHook;
+import bl.agent.hook.LookDirectionHook;
 import bl.agent.hook.OverlayMessageHook;
 import bl.agent.hook.PacketHook;
 import bl.agent.hook.PositionCorrectionHook;
@@ -22,6 +25,7 @@ import bl.agent.hook.RenderLevelHook;
 import bl.agent.hook.SendPositionHook;
 import bl.agent.hook.SetScreenHook;
 import bl.agent.hook.StuckHook;
+import bl.agent.hook.SuggestionListHook;
 import bl.agent.hook.TickHook;
 import bl.agent.hook.TimerHook;
 import bl.agent.hook.UseItemHook;
@@ -38,6 +42,7 @@ public final class Agent {
         try {
             Patcher patcher = new Patcher();
             patcher.register(Descriptors.CLASS_MINECRAFT, new TickHook());
+            patcher.register(Descriptors.CLASS_MINECRAFT, new BlockBreakingHook());
             patcher.register(Descriptors.CLASS_KEYBOARD_KEY_PRESS, new KeyboardHook());
             patcher.register(Descriptors.CLASS_MINECRAFT_SET_SCREEN, new SetScreenHook());
             patcher.register(Descriptors.CLASS_PLAYER_ATTACK, new AttackHook());
@@ -49,9 +54,13 @@ public final class Agent {
             patcher.register(Descriptors.CLASS_LISTENER_SEND, new PacketHook(true));
             patcher.register(Descriptors.CLASS_CONNECTION_SEND, new PacketHook(false));
             patcher.register(Descriptors.CLASS_CLIENT_SET_ENTITY_MOTION, new ReceiveMotionHook());
+            patcher.register(Descriptors.CLASS_CLIENT_ANIMATE,
+                    new ReceivePacketHook(Descriptors.CLIENT_ANIMATE));
             patcher.register(Descriptors.CLASS_PLAYER_POSITION_LOOK, new PositionCorrectionHook());
             patcher.register(Descriptors.CLASS_SEND_POSITION, new SendPositionHook());
             patcher.register(Descriptors.CLASS_RENDER_LEVEL, new RenderLevelHook());
+            patcher.register(Descriptors.CLASS_CAMERA_UPDATE, new CameraUpdateHook());
+            patcher.register(Descriptors.CLASS_ENTITY_CHANGE_LOOK, new LookDirectionHook());
             patcher.register(Descriptors.CLASS_GAME_RENDER, new GameRenderHook());
             patcher.register(Descriptors.CLASS_GET_BLOCK_STATE, new GetBlockStateHook());
             patcher.register(Descriptors.CLASS_LEVEL_GET_BLOCK_STATE, new GetBlockStateHook());
@@ -65,6 +74,7 @@ public final class Agent {
                     new ReceivePacketHook(Descriptors.CUSTOM_PAYLOAD));
             patcher.register(Descriptors.CLASS_COMMAND_SUGGESTIONS,
                     new ReceivePacketHook(Descriptors.COMMAND_SUGGESTIONS));
+            patcher.register(Descriptors.CLASS_SUGGESTION_LIST_RENDER, new SuggestionListHook());
             patcher.register(Descriptors.CLASS_LOGIN, new ReceivePacketHook(Descriptors.LOGIN));
             patcher.register(Descriptors.CLASS_DELTA_TIMER, new TimerHook());
             instrumentation.addTransformer(patcher, true);

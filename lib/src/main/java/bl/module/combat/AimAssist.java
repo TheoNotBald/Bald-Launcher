@@ -90,8 +90,10 @@ public final class AimAssist extends Module {
         float targetPitch = (float) -Math.toDegrees(Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)));
         targetPitch = Math.max(-90.0f, Math.min(90.0f, targetPitch));
 
+        // A small proportional pull per frame, capped by SmoothAim's per-frame
+        // step limit, reads as a mouse slide instead of a sudden correction.
         float strengthValue = (float) strength.getDouble();
-        float response = 0.25f + 0.40f * strengthValue;
+        float response = 0.12f + 0.20f * strengthValue;
         smoothAim.toward(targetYaw, targetPitch, turnSpeed.getInt(), response, now);
     }
 

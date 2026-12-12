@@ -10,6 +10,7 @@ import bl.mc.Worlds;
 import bl.module.Category;
 import bl.module.Module;
 import bl.module.Setting;
+import bl.module.player.InventoryActions;
 
 /**
  * End-crystal aura.
@@ -19,6 +20,10 @@ import bl.module.Setting;
  * exposure, and armor plus toughness reduce the raw damage. This replaces the
  * old linear approximation, which treated a point-blank crystal as only six
  * hearts and made every damage threshold meaningless.</p>
+ *
+ * <p>Vanilla only allows a crystal on obsidian or bedrock. When no such support
+ * is near the target, the aura can place obsidian itself and put the crystal on
+ * that block on a later tick.</p>
  */
 public final class CrystalAura extends Module {
 
@@ -26,6 +31,10 @@ public final class CrystalAura extends Module {
     private static final String LIVING = "net/minecraft/world/entity/LivingEntity";
     private static final double POWER = 6.0;
     private static final double RADIUS = 12.0;
+
+    private record ObsidianPlacement(int x, int y, int z,
+            int clickX, int clickY, int clickZ, String face) {
+    }
 
     private final Setting targetRange = setting(Setting.decimal("Target range", 8.0, 3.0, 12.0));
     private final Setting placeRange = setting(Setting.decimal("Place range", 4.5, 2.0, 6.0));
@@ -45,9 +54,12 @@ public final class CrystalAura extends Module {
     private final Setting lethalSafety = setting(Setting.bool("Lethal safety", true));
     private final Setting totemSafety = setting(Setting.bool("Allow with totem", true,
             () -> lethalSafety.getBool()));
+    private final Setting placeObsidian = setting(Setting.bool("Place obsidian", true));
+    private final Setting refill = setting(Setting.bool("Refill from inventory", true));
 
     private int placeCooldown;
     private int breakCooldown;
+    private int refillCooldown;
     private int originalSlot = -1;
 
     public CrystalAura() {
@@ -58,6 +70,7 @@ public final class CrystalAura extends Module {
     protected void onEnable() {
         placeCooldown = 0;
         breakCooldown = 0;
+        refillCooldown = 0;
         originalSlot = -1;
     }
 
@@ -65,6 +78,7 @@ public final class CrystalAura extends Module {
     protected void onDisable() {
         placeCooldown = 0;
         breakCooldown = 0;
+        refillCooldown = 0;
         int slot = originalSlot;
         originalSlot = -1;
         if (switchBack.getBool() && slot >= 0) {
@@ -87,6 +101,9 @@ public final class CrystalAura extends Module {
         if (Reflect.fieldOfType(minecraft, "net/minecraft/client/gui/screens/Screen") != null) {
             return;
         }
+        if (refillCooldown > 0) {
+            refillCooldown--;
+        }
         Object target = bestTarget(player);
         if (target == null) {
             return;
@@ -106,9 +123,17 @@ public final class CrystalAura extends Module {
         }
         if (place.getBool() && placeCooldown-- <= 0) {
             int[] placement = bestPlacement(world, player, target);
-            if (placement != null
-                    && placeCrystal(player, gameMode, placement[0], placement[1], placement[2])) {
-                placeCooldown = Math.max(0, placeDelay.getInt());
+            if (placement != null) {
+                if (placeCrystal(player, gameMode, placement[0], placement[1], placement[2])) {
+                    placeCooldown = Math.max(0, placeDelay.getInt());
+                }
+                return;
+            }
+            if (placeObsidian.getBool()) {
+                ObsidianPlacement support = bestObsidianPlacement(world, player, target);
+                if (support != null && placeSupport(player, gameMode, support)) {
+                    placeCooldown = Math.max(0, placeDelay.getInt());
+                }
             }
         }
     }
@@ -214,9 +239,98 @@ public final class CrystalAura extends Module {
         return best;
     }
 
+    /**
+     * Looks for an air block next to the target where obsidian can be placed,
+     * with room for a crystal on top of it. The spot must already touch a solid
+     * block, because the placement packet has to click a real face.
+     */
+    private ObsidianPlacement bestObsidianPlacement(Object world, Object player, Object target) {
+        int baseX = (int) Math.floor(Worlds.coordinate(target, "getX", "x"));
+        int baseY = (int) Math.floor(Worlds.coordinate(target, "getY", "y"));
+        int baseZ = (int) Math.floor(Worlds.coordinate(target, "getZ", "z"));
+        List<double[]> existing = crystalPositions();
+        ObsidianPlacement best = null;
+        double bestDamage = 0.0;
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                if (dx == 0 && dz == 0) {
+                    continue;
+                }
+                for (int dy = -1; dy <= 1; dy++) {
+                    int x = baseX + dx;
+                    int y = baseY + dy;
+                    int z = baseZ + dz;
+                    if (!Interactions.isAir(world, x, y, z)
+                            || !Interactions.isAir(world, x, y + 1, z)
+                            || !Interactions.isAir(world, x, y + 2, z)) {
+                        continue;
+                    }
+                    double crystalX = x + 0.5;
+                    double crystalY = y + 1.0;
+                    double crystalZ = z + 0.5;
+                    if (Interactions.distance(player, crystalX, crystalY, crystalZ)
+                            > placeRange.getDouble()) {
+                        continue;
+                    }
+                    if (crystalNear(existing, crystalX, crystalY, crystalZ)) {
+                        continue;
+                    }
+                    if (inside(target, crystalX, crystalY, crystalZ)
+                            || inside(player, crystalX, crystalY, crystalZ)) {
+                        continue;
+                    }
+                    double damage = damage(world, crystalX, crystalY, crystalZ, target);
+                    if (damage < minDamage.getDouble() || damage <= bestDamage) {
+                        continue;
+                    }
+                    if (!safeSelf(world, player, crystalX, crystalY, crystalZ)) {
+                        continue;
+                    }
+                    ObsidianPlacement placement = findSupport(world, player, x, y, z);
+                    if (placement == null) {
+                        continue;
+                    }
+                    bestDamage = damage;
+                    best = placement;
+                }
+            }
+        }
+        return best;
+    }
+
+    /** Finds a solid neighbour of an air spot to click for a placement there. */
+    private ObsidianPlacement findSupport(Object world, Object player, int x, int y, int z) {
+        int[][] neighbours = {
+                { 0, -1, 0 },
+                { 0, 1, 0 },
+                { 0, 0, -1 },
+                { 0, 0, 1 },
+                { -1, 0, 0 },
+                { 1, 0, 0 },
+        };
+        String[] faces = { "UP", "DOWN", "SOUTH", "NORTH", "EAST", "WEST" };
+        for (int index = 0; index < neighbours.length; index++) {
+            int[] offset = neighbours[index];
+            int nx = x + offset[0];
+            int ny = y + offset[1];
+            int nz = z + offset[2];
+            if (!Worlds.solid(world, nx + 0.5, ny + 0.5, nz + 0.5)) {
+                continue;
+            }
+            if (Interactions.distanceToBlock(player, nx, ny, nz) > placeRange.getDouble() + 0.5) {
+                continue;
+            }
+            return new ObsidianPlacement(x, y, z, nx, ny, nz, faces[index]);
+        }
+        return null;
+    }
+
     private boolean placeCrystal(Object player, Object gameMode, int x, int y, int z) {
         int slot = Interactions.findHotbar(player, "minecraft:end_crystal");
         if (slot < 0) {
+            // Move a stack into the hotbar and use it on the next attempt, after
+            // the inventory prediction has landed.
+            refillItem(player, "minecraft:end_crystal");
             return false;
         }
         int current = Interactions.selectedSlot(player);
@@ -238,6 +352,63 @@ public final class CrystalAura extends Module {
             Worlds.swingMainHand(player);
         }
         return placed;
+    }
+
+    private boolean placeSupport(Object player, Object gameMode, ObsidianPlacement placement) {
+        int slot = Interactions.findHotbar(player, "minecraft:obsidian");
+        if (slot < 0) {
+            refillItem(player, "minecraft:obsidian");
+            return false;
+        }
+        if (!autoSwitch.getBool() && Interactions.selectedSlot(player) != slot) {
+            return false;
+        }
+        int current = Interactions.selectedSlot(player);
+        if (current != slot) {
+            if (originalSlot < 0) {
+                originalSlot = current;
+            }
+            Interactions.selectSlot(player, slot);
+        }
+        if (rotate.getBool()) {
+            Interactions.lookAt(player, placement.clickX() + 0.5,
+                    placement.clickY() + 0.5, placement.clickZ() + 0.5);
+            Interactions.syncLook(player);
+        }
+        boolean placed = Interactions.useOnBlock(player, gameMode,
+                placement.clickX(), placement.clickY(), placement.clickZ(), placement.face());
+        if (placed) {
+            Worlds.swingMainHand(player);
+        }
+        return placed;
+    }
+
+    /** Moves a stack from the main inventory into a free hotbar slot. */
+    private boolean refillItem(Object player, String id) {
+        if (!refill.getBool() || refillCooldown > 0 || Interactions.screenOpen()) {
+            return false;
+        }
+        Object inventory = Reflect.call(player, "getInventory");
+        if (inventory == null) {
+            return false;
+        }
+        int target = Interactions.firstEmptyHotbar(player);
+        if (target < 0) {
+            target = Interactions.selectedSlot(player);
+        }
+        for (int index = 9; index < 36; index++) {
+            Object stack = Reflect.call(inventory, "getStack", index);
+            if (stack == null || Boolean.TRUE.equals(Reflect.call(stack, "isEmpty"))
+                    || !id.equals(Interactions.itemId(stack))) {
+                continue;
+            }
+            if (!InventoryActions.click(player, index, target, "SWAP")) {
+                return false;
+            }
+            refillCooldown = 3;
+            return true;
+        }
+        return false;
     }
 
     private boolean safeSelf(Object world, Object player, double x, double y, double z) {

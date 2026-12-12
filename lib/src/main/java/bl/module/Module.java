@@ -107,6 +107,14 @@ public abstract class Module {
         }
     }
 
+    /**
+     * A raw key press with no screen open. Modules that bind their own action
+     * key (not the module on/off key) return true so the press is consumed.
+     */
+    public boolean onKeyPressed(int key) {
+        return false;
+    }
+
     public final boolean isAvailable() {
         return true;
     }
@@ -157,10 +165,10 @@ public abstract class Module {
             Map.entry("AutoClicker", "Automatically clicks while you hold attack."),
             Map.entry("AutoShield", "Automatically raises your shield."),
             Map.entry("ShieldImportance", "Gives the offhand shield priority over selected main-hand items."),
-            Map.entry("AttributeSwap", "Swaps hotbar items around an attack so their attributes apply."),
+            Map.entry("AttributeSwap", "Swaps hotbar items around an attack so their attributes apply, with a two-slot key swap and spear dash."),
             Map.entry("AutoStun", "Double-hits a raised shield with an axe to launch the target."),
             Map.entry("AutoStunSlam", "Axe shield-break followed by a falling mace smash."),
-            Map.entry("AutoKbDisplace", "Turns attack knockback to the side with a rotation flick."),
+            Map.entry("AutoKbDisplace", "Turns a sprint hit's knockback to the side with a rotation flick."),
             Map.entry("CrystalAura", "Places and detonates end crystals with vanilla damage estimates."),
             Map.entry("AutoTrap", "Builds a block trap around a nearby target."),
             Map.entry("CrystalOptimizer", "Attacks crystals instantly and clears the place delay."),
@@ -191,6 +199,7 @@ public abstract class Module {
             Map.entry("NoClip", "Lets you move through blocks client-side."),
             Map.entry("ElytraSpeed", "Flies faster while gliding."),
             Map.entry("Scaffold", "Places blocks under your feet while walking."),
+            Map.entry("Bridger", "Places blocks ahead while you bridge and stops at edges."),
             Map.entry("InventoryMove", "Lets you move while an inventory or container is open."),
             Map.entry("GhostBlock", "Places a client-side block that vanishes after a moment."),
             Map.entry("ReverseStep", "Pulls you down quickly."),
@@ -199,6 +208,8 @@ public abstract class Module {
             Map.entry("Spider", "Climbs walls."),
             Map.entry("Sprint", "Automatically sprints."),
             Map.entry("Step", "Allows you to step up blocks."),
+            Map.entry("AutoDrainBucket", "Fills an empty bucket from nearby water sources, ignoring your own placements."),
+            Map.entry("AutoDrainWeb", "Breaks cobwebs around you with silent or smooth aim."),
             Map.entry("AutoEat", "Automatically eats food."),
             Map.entry("FastEat", "Eats food faster with extra movement packets."),
             Map.entry("AutoFish", "Automatically fishes."),
@@ -211,7 +222,10 @@ public abstract class Module {
             Map.entry("BlockESP", "Highlights blocks."),
             Map.entry("ESP", "Highlights entities."),
             Map.entry("ItemESP", "Highlights items."),
+            Map.entry("InventoryHud", "Shows other players' held, armor and offhand items above their heads."),
             Map.entry("Nametags", "Renders better nametags."),
+            Map.entry("Freecam", "Detaches the camera and flies it with WASD, Space and Shift; the player stays put."),
+            Map.entry("FreeLook", "Turns the camera without turning the player; aim and movement stay unchanged."),
             Map.entry("Tracers", "Draws lines to entities."),
             Map.entry("AutoFarm", "Automatically farms crops."),
             Map.entry("AutoMine", "Automatically mines blocks."),
@@ -224,6 +238,7 @@ public abstract class Module {
             Map.entry("AutoChatGame", "Answers math, typing and word chat games."),
             Map.entry("BotBook", "Fills and signs books in your hotbar."),
             Map.entry("PingSpoof", "Adds delay to keep-alive replies to raise ping."),
+            Map.entry("AntiAfk", "Moves slightly to avoid AFK timeouts and rejoins after a disconnect."),
             Map.entry("Timer", "Changes the game speed."),
             Map.entry("AutoWalk", "Automatically walks forward."),
             Map.entry("AutoJump", "Automatically jumps."),

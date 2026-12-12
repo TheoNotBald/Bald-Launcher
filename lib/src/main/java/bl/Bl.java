@@ -57,6 +57,7 @@ import bl.module.combat.TriggerBot;
 import bl.module.combat.Velocity;
 import bl.module.movement.Flight;
 import bl.module.movement.AirJump;
+import bl.module.movement.Bridger;
 import bl.module.movement.ElytraSpeed;
 import bl.module.movement.GhostBlock;
 import bl.module.movement.InventoryMove;
@@ -80,6 +81,8 @@ import bl.module.movement.Step;
 import bl.module.movement.Timer;
 import bl.module.player.AutoRespawn;
 import bl.module.player.AutoArmor;
+import bl.module.player.AutoDrainBucket;
+import bl.module.player.AutoDrainWeb;
 import bl.module.player.AutoEat;
 import bl.module.player.AutoFillHand;
 import bl.module.player.ChestStealer;
@@ -91,7 +94,10 @@ import bl.module.player.FastEat;
 import bl.module.player.KeyHoldModule;
 import bl.module.player.PotionSaver;
 import bl.module.render.ESP;
+import bl.module.render.Freecam;
+import bl.module.render.FreeLook;
 import bl.module.render.GhostLog;
+import bl.module.render.InventoryHud;
 import bl.module.render.ItemESP;
 import bl.module.render.BlockESP;
 import bl.module.render.Nametags;
@@ -102,6 +108,7 @@ import bl.module.world.AutoMine;
 import bl.module.world.AutoReplant;
 import bl.module.world.SpeedMine;
 import bl.module.world.TreeFeller;
+import bl.module.misc.AntiAfk;
 import bl.module.misc.AutoChatGame;
 import bl.module.misc.BotBook;
 import bl.module.misc.Macros;
@@ -448,16 +455,18 @@ public final class Bl {
         add(new Sprint(), new Step(), new NoFall(), new Speed(), new Flight(), new LongJump(), new SafeWalk(),
                 new Timer(), new AirJump(), new NoJumpDelay(), new Spider(), new ReverseStep(),
                 new NoSlow(), new AutoSwim(), new FastLadder(), new AntiWeb(), new Jesus(),
-                new Scaffold(), new InventoryMove(), new GhostBlock(), new NoClip(), new ElytraSpeed());
+                new Scaffold(), new Bridger(), new InventoryMove(), new GhostBlock(), new NoClip(), new ElytraSpeed());
         add(new AutoRespawn(), new FastPlace());
-        add(new AutoEat(), new FastEat(), new AutoTool(), new AutoArmor(), new AutoTotem(),
+        add(new AutoDrainBucket(), new AutoDrainWeb(), new AutoEat(), new FastEat(),
+                new AutoTool(), new AutoArmor(), new AutoTotem(),
                 new AutoFish(), new AutoLoot(), new ChestStealer(), new AutoFillHand(), new PotionSaver());
         add(new FastBreak(), new SpeedMine(), new AutoMine(), new AutoFarm(), new TreeFeller(), new AutoReplant(),
                 new KeyHoldModule("AutoWalk", "keyUp"),
                 new KeyHoldModule("AutoJump", "keyJump"), new KeyHoldModule("HoldSneak", "keyShift"),
                 new KeyHoldModule("HoldSprint", "keySprint"), new KeyHoldModule("HoldUse", "keyUse"));
-        add(new ESP(), new Tracers(), new Nametags(), new ItemESP(), new BlockESP(), new GhostLog());
-        add(new Macros(), new AutoChatGame(), new BotBook(), new PingSpoof());
+        add(new ESP(), new Tracers(), new Nametags(), new Freecam(), new FreeLook(), new ItemESP(),
+                new BlockESP(), new GhostLog(), new InventoryHud());
+        add(new Macros(), new AutoChatGame(), new BotBook(), new PingSpoof(), new AntiAfk());
 
         bus.subscribe(SetScreenEvent.class, event -> {
             if (event.screen == null) {
@@ -489,6 +498,8 @@ public final class Bl {
             instance.pollMenuKey();
             instance.rotations.tick();
             instance.gui.tick();
+            bl.render.ChatStyle.tick();
+            bl.render.ChatCompletions.tick();
             ClientCommands.installCommandEntry();
             ClientCommands.tickServerProbe();
             instance.openPendingMenu();
@@ -622,10 +633,6 @@ public final class Bl {
                 throw new IllegalStateException("Could not invoke original Minecraft attack method");
             }
         } finally {
-            AutoKbDisplace kbDisplace = AutoKbDisplace.INSTANCE;
-            if (kbDisplace != null) {
-                kbDisplace.afterAttack(player);
-            }
             AutoStun autoStun = AutoStun.INSTANCE;
             if (autoStun != null) {
                 autoStun.afterAttack(player);
@@ -638,6 +645,15 @@ public final class Bl {
      * offhand use while ShieldImportance is on, so the shield comes up and the
      * throw never starts; the use packet is sent inside the call it replaces.
      */
+    /**
+     * Called from the vanilla block-breaking handler before it can abort a break
+     * that AutoDrainWeb started itself.
+     */
+    public static boolean skipBlockBreaking() {
+        AutoDrainWeb web = AutoDrainWeb.INSTANCE;
+        return web != null && web.holdsBreak();
+    }
+
     public static Object useItemIntercept(Object gameMode, Object player, Object hand) {
         try {
             ShieldImportance shield = ShieldImportance.INSTANCE;
@@ -796,6 +812,14 @@ public final class Bl {
         } catch (Throwable t) {
             reportFailure("Server probe", t);
         }
+        try {
+            Velocity velocity = Velocity.INSTANCE;
+            if (velocity != null) {
+                velocity.onIncomingPacket(packet);
+            }
+        } catch (Throwable t) {
+            reportFailure("Velocity swing cue", t);
+        }
     }
 
     public static void onSendPosition() {
@@ -808,6 +832,34 @@ public final class Bl {
         } catch (Throwable t) {
             fault(t);
         }
+    }
+
+    /** Called from the end of Camera#update, before the view matrices are built. */
+    public static void cameraUpdate(Object camera) {
+        if (destroyed) {
+            return;
+        }
+        try {
+            bl.mc.Cameras.apply(camera);
+        } catch (Throwable t) {
+            reportFailure("Camera", t);
+        }
+    }
+
+    /** Called from Entity#changeLookDirection; true consumes the mouse delta. */
+    public static boolean cameraLook(Object entity, double dx, double dy) {
+        if (destroyed) {
+            return false;
+        }
+        try {
+            if (entity != null && entity == bl.mc.Reflect.player()
+                    && bl.mc.Cameras.look(dx, dy)) {
+                return true;
+            }
+        } catch (Throwable t) {
+            reportFailure("Camera look", t);
+        }
+        return false;
     }
 
     public static void renderLevel(Object renderer, Object tickCounter, Object camera,
@@ -893,7 +945,10 @@ public final class Bl {
         if (game == null) {
             return false;
         }
-        return bl.mc.Reflect.getField(game, "currentScreen") != null;
+        // Resolve the Screen field by type. Its runtime name is not the Yarn
+        // name, so a name lookup can return null and let keybinds fire while
+        // the player is typing in chat.
+        return bl.mc.Reflect.fieldOfType(game, "net/minecraft/client/gui/screens/Screen") != null;
     }
 
     public static void onKey(Object source, int keyCode, int action, int namespace) {
@@ -919,6 +974,11 @@ public final class Bl {
                 if (module.keybind != 0 && module.keybind == keyCode) {
                     module.toggle();
                     saveConfiguration();
+                }
+            }
+            for (Module module : instance.modules) {
+                if (module.onKeyPressed(keyCode)) {
+                    return;
                 }
             }
             Macros macros = Macros.INSTANCE;
@@ -969,7 +1029,8 @@ public final class Bl {
                 throw new IllegalStateException("GLFW did not return the Right Shift key state");
             }
             boolean pressed = keyState.intValue() == 1;
-            Object currentScreen = bl.mc.Reflect.getField(minecraft, "currentScreen");
+            Object currentScreen = bl.mc.Reflect.fieldOfType(minecraft,
+                    "net/minecraft/client/gui/screens/Screen");
             // Right Shift may close the agent's own dashboard, but it must not
             // open over chat, the pause menu, or any other player screen.
             if (pressed && !rightShiftDown && !gui.isWorldLoading()
@@ -1062,6 +1123,18 @@ public final class Bl {
             fault(t);
             return false;
         }
+    }
+
+    /**
+     * Called at the head of the vanilla suggestion-list render. True means the
+     * list was handed to the capture-excluded overlay and the vanilla drawing
+     * must be skipped; false means Minecraft draws it normally.
+     */
+    public static boolean suggestionList(Object list, Object graphics, int mouseX, int mouseY) {
+        if (destroyed || instance == null) {
+            return false;
+        }
+        return bl.render.ChatCompletions.render(list, graphics, mouseX, mouseY);
     }
 
     public static void renderMenu(Object screen, Object graphics, int mouseX, int mouseY, float delta) {

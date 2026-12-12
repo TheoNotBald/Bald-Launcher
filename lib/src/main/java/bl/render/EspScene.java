@@ -768,6 +768,27 @@ public final class EspScene {
                 && screenPoint[1] <= current.height() + marginY;
     }
 
+    /** Width of the framebuffer the current snapshot is projected into. */
+    public int frameWidth() {
+        return framebufferWidth;
+    }
+
+    /** Height of the framebuffer the current snapshot is projected into. */
+    public int frameHeight() {
+        return framebufferHeight;
+    }
+
+    /**
+     * Projects one world point into the framebuffer pixels of this frame, using
+     * the same matrices the ESP boxes use. Modules that draw screen-space HUD
+     * elements anchored to entities (the inventory cards) call this during the
+     * render pass; false means the point is behind the camera.
+     */
+    public boolean projectPoint(double x, double y, double z, float[] out) {
+        EspProjector current = projector();
+        return current != null && current.point(x, y, z, out);
+    }
+
     private void purge() {
         Iterator<Map.Entry<Integer, Track>> iterator = tracks.entrySet().iterator();
         while (iterator.hasNext()) {

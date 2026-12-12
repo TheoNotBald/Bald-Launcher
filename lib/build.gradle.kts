@@ -348,6 +348,7 @@ val genDescriptors = tasks.register("genDescriptors") {
     doLast {
         val hookSpecs = listOf(
             "MINECRAFT" to Triple("net/minecraft/client/Minecraft", "tick", "()V"),
+            "BLOCK_BREAKING" to Triple("net/minecraft/client/Minecraft", "continueAttack", "(Z)V"),
             "KEYBOARD_KEY_PRESS" to Triple("net/minecraft/client/KeyboardHandler", "keyPress", "KeyEvent;)V"),
             "KEY_EVENT_KEY" to Triple("net/minecraft/client/input/KeyEvent", "key", "()I"),
             "SCREEN_RENDER" to Triple("net/minecraft/client/gui/screens/Screen", "render", "GuiGraphics;IIF)V"),
@@ -366,9 +367,12 @@ val genDescriptors = tasks.register("genDescriptors") {
             "LISTENER_SEND" to Triple("net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl", "send", "protocol/Packet;)V"),
             "CONNECTION_SEND" to Triple("net/minecraft/network/Connection", "send", "protocol/Packet;)V"),
             "CLIENT_SET_ENTITY_MOTION" to Triple("net/minecraft/client/multiplayer/ClientPacketListener", "handleSetEntityMotion", "ClientboundSetEntityMotionPacket;)V"),
+            "CLIENT_ANIMATE" to Triple("net/minecraft/client/multiplayer/ClientPacketListener", "handleAnimate", "ClientboundAnimatePacket;)V"),
             "PLAYER_POSITION_LOOK" to Triple("net/minecraft/client/multiplayer/ClientPacketListener", "handleMovePlayer", "ClientboundPlayerPositionPacket;)V"),
             "SEND_POSITION" to Triple("net/minecraft/client/player/LocalPlayer", "sendPosition", "()V"),
             "RENDER_LEVEL" to Triple("net/minecraft/client/renderer/LevelRenderer", "renderLevel", "Camera;"),
+            "CAMERA_UPDATE" to Triple("net/minecraft/client/Camera", "setup", "ZZF)V"),
+            "ENTITY_CHANGE_LOOK" to Triple("net/minecraft/world/entity/Entity", "turn", "(DD)V"),
             "GAME_RENDER" to Triple("net/minecraft/client/renderer/GameRenderer", "render", "DeltaTracker;Z)V"),
             "GET_BLOCK_STATE" to Triple("net/minecraft/world/level/BlockGetter", "getBlockState", "BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;"),
             "LEVEL_GET_BLOCK_STATE" to Triple("net/minecraft/world/level/Level", "getBlockState", "BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;"),
@@ -381,6 +385,7 @@ val genDescriptors = tasks.register("genDescriptors") {
             "PING" to Triple("net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl", "handlePing", "ClientboundPingPacket;)V"),
             "CUSTOM_PAYLOAD" to Triple("net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl", "handleCustomPayload", "ClientboundCustomPayloadPacket;)V"),
             "COMMAND_SUGGESTIONS" to Triple("net/minecraft/client/multiplayer/ClientPacketListener", "handleCommandSuggestions", "ClientboundCommandSuggestionsPacket;)V"),
+            "SUGGESTION_LIST_RENDER" to Triple("net/minecraft/client/gui/components/CommandSuggestions\$SuggestionsList", "render", "GuiGraphics;II)V"),
             "LOGIN" to Triple("net/minecraft/client/multiplayer/ClientPacketListener", "handleLogin", "ClientboundLoginPacket;)V"),
             "DELTA_TIMER" to Triple("net/minecraft/client/DeltaTracker\$Timer", "advanceTime", "(JZ)I"),
         )

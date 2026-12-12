@@ -9,6 +9,13 @@ import bl.mc.Reflect;
  */
 public final class SmoothAim {
 
+    /**
+     * Largest turn in one rendered frame. A dropped frame or a very high Turn
+     * speed would otherwise turn a single frame into a screen-sized jump; the
+     * cap keeps every correction a continuous mouse-like slide.
+     */
+    private static final float MAX_STEP_DEGREES = 12.0f;
+
     private long lastNanos;
 
     /**
@@ -30,7 +37,7 @@ public final class SmoothAim {
         }
         dt = Math.min(dt, 0.1f);
 
-        float maxStep = Math.max(0.05f, speed * dt);
+        float maxStep = Math.max(0.05f, Math.min(speed * dt, MAX_STEP_DEGREES));
         float yawError = wrap(targetYaw - Reflect.yaw());
         float pitchError = clampPitch(targetPitch) - Reflect.pitch();
         float yawStep = clamp(yawError * response, -maxStep, maxStep);
