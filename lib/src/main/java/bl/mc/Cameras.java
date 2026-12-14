@@ -31,6 +31,8 @@ public final class Cameras {
     private static Object owner;
     private static Object level;
     private static boolean moving;
+    /** smartCull value from before freecam turned hidden-section culling off. */
+    private static Boolean smartCullBefore;
 
     private Cameras() {
     }
@@ -89,6 +91,66 @@ public final class Cameras {
             freecam = false;
             lastFrame = 0L;
             AgentLog.info("[Bald Agent] Freecam off");
+        }
+        restoreCulling();
+    }
+
+    /**
+     * Turns the game's hidden-section culling off while freecam is on.
+     *
+     * <p>Both the vanilla renderer and VulkanMod read {@code Minecraft.smartCull}.
+     * With it off, VulkanMod skips its advanced chunk-culling path, so the
+     * "Aggressive" advanced culling setting no longer prunes cave sections
+     * behind corners. Every loaded section inside the view frustum then draws.</p>
+     */
+    public static void holdCulling(boolean hidden) {
+        Object minecraft = Reflect.instance();
+        if (minecraft == null) {
+            return;
+        }
+        if (!hidden) {
+            restoreCulling();
+            return;
+        }
+        Object current = Reflect.getField(minecraft, "smartCull");
+        if (smartCullBefore == null) {
+            smartCullBefore = current instanceof Boolean value ? value : Boolean.TRUE;
+        }
+        if (!Boolean.FALSE.equals(current) && Reflect.setField(minecraft, "smartCull", false)) {
+            AgentLog.info("[Bald Agent] Freecam section culling off");
+            refreshRenderer();
+        }
+    }
+
+    /** Puts the game's own hidden-section culling state back. */
+    public static void restoreCulling() {
+        if (smartCullBefore == null) {
+            return;
+        }
+        boolean value = smartCullBefore;
+        smartCullBefore = null;
+        Object minecraft = Reflect.instance();
+        if (minecraft != null && Reflect.setField(minecraft, "smartCull", value)) {
+            AgentLog.info("[Bald Agent] Freecam section culling restored to " + value);
+            refreshRenderer();
+        }
+    }
+
+    /**
+     * Asks the active renderer to rebuild its visible-section list now. Without
+     * this the new culling state only takes effect after the camera moves.
+     */
+    private static void refreshRenderer() {
+        // VulkanMod keeps its own section graph; mark it for a rebuild too.
+        Class<?> vulkan = Types.find("net/vulkanmod/render/chunk/WorldRenderer");
+        if (vulkan != null) {
+            Object renderer = Reflect.call(vulkan, "getInstance");
+            Reflect.invoke(renderer, "scheduleGraphUpdate");
+        }
+        Object minecraft = Reflect.instance();
+        Object vanilla = minecraft == null ? null : Reflect.getField(minecraft, "levelRenderer");
+        if (!Reflect.invoke(vanilla, "needsUpdate")) {
+            Reflect.invoke(vanilla, "allChanged");
         }
     }
 

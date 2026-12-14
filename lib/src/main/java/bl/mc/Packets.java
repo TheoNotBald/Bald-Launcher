@@ -46,6 +46,15 @@ public final class Packets {
                 collision instanceof Boolean value && value);
     }
 
+    /** Full movement packet with explicit values, used when rebuilding one. */
+    public static Object full(double x, double y, double z, float yaw, float pitch,
+            boolean onGround, boolean horizontalCollision) {
+        return construct("net/minecraft/network/packet/c2s/play/PlayerMoveC2SPacket$Full",
+                new Class<?>[] { double.class, double.class, double.class, float.class, float.class,
+                        boolean.class, boolean.class },
+                x, y, z, yaw, pitch, onGround, horizontalCollision);
+    }
+
     /** Rotation-only movement packet, used to flick the server-side yaw for one packet. */
     public static Object look(float yaw, float pitch, boolean onGround,
             boolean horizontalCollision) {
@@ -59,6 +68,12 @@ public final class Packets {
         return construct("net/minecraft/network/packet/c2s/play/PlayerMoveC2SPacket$PositionAndOnGround",
                 new Class<?>[] { double.class, double.class, double.class, boolean.class, boolean.class },
                 x, y, z, onGround, horizontalCollision);
+    }
+
+    /** Ground-only movement packet, used when the original carried no other change. */
+    public static Object onGroundOnly(boolean onGround, boolean horizontalCollision) {
+        return construct("net/minecraft/network/packet/c2s/play/PlayerMoveC2SPacket$OnGroundOnly",
+                new Class<?>[] { boolean.class, boolean.class }, onGround, horizontalCollision);
     }
 
     public static Object keepAlive(long id) {

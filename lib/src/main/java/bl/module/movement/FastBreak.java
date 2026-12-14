@@ -1,10 +1,22 @@
 package bl.module.movement;
 
-import bl.mc.Reflect;
+import bl.mc.Mining;
 import bl.module.Category;
 import bl.module.Module;
+import bl.module.Setting;
 
+/**
+ * Breaks blocks faster.
+ *
+ * <p>Vanilla pauses five ticks after each block and always plays out the last
+ * part of the break animation. This module removes the pause and finishes the
+ * block as soon as the progress passes {@code Break damage}, the same way other
+ * clients do it: a block that never gains progress (bedrock, barriers) is left
+ * alone, so no ghost blocks appear.
+ */
 public final class FastBreak extends Module {
+
+    private final Setting breakDamage = setting(Setting.decimal("Break damage", 0.8, 0.1, 1.0));
 
     public FastBreak() {
         super("FastBreak", Category.WORLD, true);
@@ -12,20 +24,21 @@ public final class FastBreak extends Module {
 
     @Override
     protected void onTick() {
-        Object minecraft = Reflect.instance();
-        Object options = Reflect.getField(minecraft, "options");
-        Object attack = Reflect.getField(options, "keyAttack");
-        if (!Boolean.TRUE.equals(Reflect.call(attack, "isPressed"))) {
+        if (!Mining.breaking()) {
             return;
         }
-        Object hit = Reflect.getField(minecraft, "hitResult");
-        Object type = Reflect.call(hit, "getType");
-        if (hit == null || type == null || !type.toString().equals("BLOCK")) {
+        Object gameMode = Mining.gameMode();
+        if (gameMode == null) {
             return;
         }
-        Object gameMode = Reflect.getField(minecraft, "gameMode");
-        if (gameMode == null || !Reflect.setField(gameMode, "destroyDelay", 0)) {
-            throw new IllegalStateException("Could not clear the local block-breaking delay");
+        Mining.clearDelay(gameMode);
+        if (Mining.progress(gameMode) > (float) breakDamage.getDouble()) {
+            Mining.setProgress(gameMode, 1.0f);
         }
+    }
+
+    @Override
+    protected void onDisable() {
+        Mining.restoreDelay();
     }
 }

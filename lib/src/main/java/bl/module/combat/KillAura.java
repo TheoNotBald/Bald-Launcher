@@ -94,6 +94,11 @@ public final class KillAura extends Module {
             clearTarget();
             return;
         }
+        if (AutoKbDisplace.INSTANCE != null && AutoKbDisplace.INSTANCE.isTurning()) {
+            // AutoKbDisplace owns the camera and the next hit. Do not queue a
+            // second attack into its flick or its pull back.
+            return;
+        }
         if (sprintOnly.getBool() && !isSprinting(player)) {
             clearTarget();
             return;

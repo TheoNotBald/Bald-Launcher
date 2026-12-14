@@ -36,12 +36,12 @@ public final class InventoryHud extends Module {
     private static final int GAP = 4;
     private static final int PAD = 3;
     private static final int SLOTS = 6;
+    /** Fixed card size in framebuffer pixels; distance, zoom and GUI scale do not change it. */
+    private static final float CARD_SCALE = 4.0f;
 
     private final Setting height = setting(Setting.integer("Height", 12, 0, 100));
     private final Setting range = setting(Setting.integer("Range", 64, 8, 128));
-    private final Setting scale = setting(Setting.decimal("Scale", 0.8, 0.1, 3.0));
-    private final Setting minScale = setting(Setting.decimal("Min scale", 0.5, 0.1, 2.0));
-    private final Setting maxScale = setting(Setting.decimal("Max scale", 2.0, 0.5, 4.0));
+    private final Setting scale = setting(Setting.decimal("Scale", 1.0, 0.1, 3.0));
 
     private final float[] screen = new float[4];
     private boolean reported;
@@ -93,8 +93,7 @@ public final class InventoryHud extends Module {
         }
         int width = scene.frameWidth();
         int heightPixels = scene.frameHeight();
-        int[] scaled = screenSize(minecraft);
-        if (width <= 0 || heightPixels <= 0 || scaled == null) {
+        if (width <= 0 || heightPixels <= 0) {
             overlay.submitHud(null);
             if (!reported) {
                 reported = true;
@@ -105,13 +104,15 @@ public final class InventoryHud extends Module {
         if (!overlay.isActive()) {
             overlay.start();
         }
-        float guiScale = Math.max(1.0f, width / (float) Math.max(1, scaled[0]));
+        // One fixed size for every frame, independent of the GUI scale, the
+        // field of view and the distance. Scale only changes it on purpose.
+        float unitScale = CARD_SCALE;
         if (!reported) {
             reported = true;
             AgentLog.info("[Bald HUD] equipment cards at " + width + "x" + heightPixels
-                    + " scale=" + guiScale);
+                    + " scale=" + unitScale);
         }
-        overlay.submitHud(build(scene, player, width, heightPixels, guiScale));
+        overlay.submitHud(build(scene, player, width, heightPixels, unitScale));
     }
 
     /**
@@ -120,15 +121,11 @@ public final class InventoryHud extends Module {
      * strip stays over that player's head while the camera moves.
      */
     private GuiSnapshot build(EspScene scene, Object self, int width, int frameHeight,
-            float guiScale) {
+            float unitScale) {
         List<GuiSnapshot.Primitive> primitives = new ArrayList<>();
         double max = range.getInt();
         double maxSquared = max * max;
-        // Scale is the manual size and always applies. Min scale and Max scale
-        // bound the distance factor: close players can grow up to Max scale and
-        // far players shrink down to Min scale, never further.
-        double low = Math.min(minScale.getDouble(), maxScale.getDouble());
-        double high = Math.max(minScale.getDouble(), maxScale.getDouble());
+        // One fixed size for every card, at every distance.
 
         for (Object entity : scene.entities()) {
             if (entity == self || !Worlds.isPlayer(entity) || !Worlds.alive(entity)) {
@@ -138,10 +135,9 @@ public final class InventoryHud extends Module {
             if (!(distanceSquared <= maxSquared)) {
                 continue;
             }
-            double distance = Math.max(1.0, Math.sqrt(distanceSquared));
-            double factor = Math.max(low, Math.min(high,
-                    1.0 - (distance - 8.0) / 48.0));
-            float unit = guiScale * (float) (scale.getDouble() * factor);
+            float unit = unitScale * (float) scale.getDouble();
+            // A very large Scale must not build a card wider than the screen.
+            unit = Math.min(unit, Math.min(width, frameHeight) / 240.0f);
             int slot = Math.max(6, Math.round(SLOT * unit));
             int gap = Math.max(1, Math.round(GAP * unit));
             int pad = Math.max(1, Math.round(PAD * unit));
@@ -331,63 +327,6 @@ public final class InventoryHud extends Module {
 
     private static int number(Object value, int fallback) {
         return value instanceof Number number ? number.intValue() : fallback;
-    }
-
-    /** Scaled GUI size, used to convert the card layout from GUI pixels. */
-    private static int[] screenSize(Object minecraft) {
-        Object window = Reflect.call(minecraft, "getWindow");
-        if (window == null) {
-            return null;
-        }
-        // Window lives in com.mojang.blaze3d.platform at runtime, outside the
-        // generated Minecraft mapping table. Its accessors are therefore only
-        // reachable by their real names: Yarn getScaledWidth, or the official
-        // getGuiScaledWidth used by this version.
-        int width = number(Reflect.call(window, "getScaledWidth"), -1);
-        int height = number(Reflect.call(window, "getScaledHeight"), -1);
-        if (width <= 0) {
-            width = number(Reflect.call(window, "getGuiScaledWidth"), -1);
-        }
-        if (height <= 0) {
-            height = number(Reflect.call(window, "getGuiScaledHeight"), -1);
-        }
-        if (width <= 0) {
-            width = number(Reflect.call(window, "method_4486"), -1);
-        }
-        if (height <= 0) {
-            height = number(Reflect.call(window, "method_4502"), -1);
-        }
-        if (width <= 0) {
-            width = number(Reflect.call(window, "o"), -1);
-        }
-        if (height <= 0) {
-            height = number(Reflect.call(window, "p"), -1);
-        }
-        if (width <= 0) {
-            width = number(Reflect.getField(window, "scaledWidth"), -1);
-        }
-        if (width <= 0) {
-            width = number(Reflect.getField(window, "guiScaledWidth"), -1);
-        }
-        if (width <= 0) {
-            width = number(Reflect.getField(window, "field_5180"), -1);
-        }
-        if (width <= 0) {
-            width = number(Reflect.getField(window, "u"), -1);
-        }
-        if (height <= 0) {
-            height = number(Reflect.getField(window, "scaledHeight"), -1);
-        }
-        if (height <= 0) {
-            height = number(Reflect.getField(window, "guiScaledHeight"), -1);
-        }
-        if (height <= 0) {
-            height = number(Reflect.getField(window, "field_5194"), -1);
-        }
-        if (height <= 0) {
-            height = number(Reflect.getField(window, "v"), -1);
-        }
-        return width > 0 && height > 0 ? new int[] { width, height } : null;
     }
 
     private static void rect(List<GuiSnapshot.Primitive> primitives,

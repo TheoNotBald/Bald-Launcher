@@ -90,6 +90,7 @@ public final class ClickGui {
     private long toastUntil;
     private boolean uiFailureReported;
     private boolean recoverRequested;
+    private boolean screenFailureReported;
     /** The world object and when it appeared; used for a short join grace period. */
     private Object settledWorld;
     private long settledAt;
@@ -121,6 +122,12 @@ public final class ClickGui {
             }
             if (menu != null && currentScreen() == menu) {
                 close();
+                return;
+            }
+            if (tearingDown()) {
+                // A title or disconnect screen has no level. Minecraft will not
+                // return to an in-game screen from there, and the dashboard
+                // has nothing to show; stay on the current screen.
                 return;
             }
             if (Bl.get() == null) {
@@ -241,6 +248,16 @@ public final class ClickGui {
 
     public void tick() {
         try {
+            if (tearingDown()) {
+                // A disconnect or world unload has already removed the level.
+                // Do not try to restore a screen: setScreen throws during that
+                // teardown and the dashboard would stay on a blank screen.
+                recoverRequested = false;
+                if (menu != null) {
+                    clearMenu();
+                }
+                return;
+            }
             if (menu != null && currentScreen() != menu) {
                 clearMenu();
             }
@@ -266,6 +283,12 @@ public final class ClickGui {
     }
 
     public void close() {
+        if (tearingDown()) {
+            // Do not call setScreen during a disconnect; clear the dashboard
+            // state and leave the disconnect or title screen in place.
+            clearMenu();
+            return;
+        }
         Object back = parent;
         try {
             boolean ownsScreen = menu != null && currentScreen() == menu;
@@ -1675,8 +1698,39 @@ public final class ClickGui {
         }
     }
 
-    private void show(Object screen) throws ReflectiveOperationException {
-        setScreen.invoke(minecraft, screen);
+    private void show(Object screen) {
+        if (tearingDown()) {
+            // Minecraft refuses to return to an in-game screen after the level
+            // is gone or while it tears down. Clearing the state is enough; the
+            // game already owns the current (disconnect or title) screen.
+            clearMenu();
+            return;
+        }
+        try {
+            setScreen.invoke(minecraft, screen);
+        } catch (Throwable error) {
+            // One bad screen change must not become a per-tick failure loop.
+            // Close the dashboard and leave the game's screen alone.
+            clearMenu();
+            if (!screenFailureReported) {
+                screenFailureReported = true;
+                AgentLog.error("[Bald Agent] Could not change the dashboard screen: " + error);
+            }
+        }
+    }
+
+    /** True while the game is leaving a world, when no screen change is legal. */
+    private boolean tearingDown() {
+        if (minecraft == null) {
+            return false;
+        }
+        if (Reflect.world() == null) {
+            return true;
+        }
+        // The flag is set before the level field is cleared, so during the
+        // hand-off the level can still be present while setScreen already throws.
+        return Boolean.TRUE.equals(
+                Reflect.getField(minecraft, "clientLevelTeardownInProgress"));
     }
 
     private void clearMenu() {
@@ -2155,14 +2209,25 @@ public final class ClickGui {
 
     private static Method findSetScreen(Class<?> minecraftType, Class<?> screenType)
             throws NoSuchMethodException {
+        // Match the mapped name, never just the (Screen)void signature. The
+        // class also has clearClientLevel(Screen), which clears the level and
+        // disconnects the player; reflection order is not guaranteed, so a
+        // signature-only pick sometimes chose that method and kicked the player
+        // out of the server when the dashboard opened.
+        java.util.Set<String> names = new java.util.LinkedHashSet<>(
+                RuntimeMappings.memberNames(minecraftType.getName(), "setScreen", false));
         for (Method method : methods(minecraftType)) {
             if (!Modifier.isStatic(method.getModifiers()) && method.getParameterCount() == 1
                     && method.getParameterTypes()[0] == screenType
-                    && method.getReturnType() == void.class) {
+                    && method.getReturnType() == void.class
+                    && names.contains(method.getName())) {
                 method.setAccessible(true);
+                AgentLog.info("[Bald Agent] Dashboard screen setter: " + method.getName());
                 return method;
             }
         }
+        // A wrong pick is worse than no dashboard: clearClientLevel would
+        // disconnect the player.
         throw new NoSuchMethodException(minecraftType.getName() + "#setScreen");
     }
 

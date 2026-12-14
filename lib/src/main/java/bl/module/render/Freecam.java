@@ -17,6 +17,7 @@ import bl.module.Setting;
 public final class Freecam extends Module {
 
     private final Setting speed = setting(Setting.decimal("Speed", 12.0, 1.0, 64.0));
+    private final Setting hiddenCaves = setting(Setting.bool("See hidden caves", true));
 
     public Freecam() {
         super("Freecam", Category.RENDER);
@@ -40,11 +41,14 @@ public final class Freecam extends Module {
         Cameras.ensureFreecam();
         Cameras.anchorToPlayer();
         Cameras.setSpeed(speed.getDouble());
+        // The setting can change while the game runs, so keep it applied.
+        Cameras.holdCulling(hiddenCaves.getBool());
         Cameras.holdStill();
     }
 
     @Override
     protected void onDisable() {
+        // disableFreecam also puts the section culling state back.
         Cameras.disableFreecam();
         Cameras.restoreKeys();
     }

@@ -320,6 +320,42 @@ public final class Interactions {
                 : Worlds.coordinate(entity, "getY", "y") + 1.62;
     }
 
+    /**
+     * Aim point on an entity's body: a little under a player's chin. Tall mobs
+     * are capped at the same height, so an enderman is aimed at a player's head
+     * height instead of its own eye height.
+     */
+    public static double bodyAimY(Object entity) {
+        double feet = Worlds.coordinate(entity, "getY", "y");
+        double height = entityHeight(entity);
+        if (!Double.isFinite(feet) || !Double.isFinite(height) || height <= 0.0) {
+            return eyeY(entity);
+        }
+        // 84% of the body height is under a player's chin. Tall mobs stop at
+        // player head height, and a small mob keeps the point inside its box.
+        double offset = Math.min(height * 0.84, 1.52);
+        offset = Math.max(0.02, Math.min(offset, height - 0.05));
+        return feet + offset;
+    }
+
+    /** Height of an entity's hitbox, or NaN when it cannot be read. */
+    public static double entityHeight(Object entity) {
+        if (entity == null) {
+            return Double.NaN;
+        }
+        Object value = Reflect.call(entity, "getBbHeight");
+        if (value instanceof Number number) {
+            return number.doubleValue();
+        }
+        Object box = Reflect.call(entity, "getBoundingBox");
+        Object minY = Reflect.getField(box, "minY");
+        Object maxY = Reflect.getField(box, "maxY");
+        if (minY instanceof Number min && maxY instanceof Number max) {
+            return max.doubleValue() - min.doubleValue();
+        }
+        return Double.NaN;
+    }
+
     public static float[] anglesTo(Object from, double x, double y, double z) {
         double dx = x - Worlds.coordinate(from, "getX", "x");
         double dy = y - eyeY(from);
@@ -353,6 +389,9 @@ public final class Interactions {
         if (gameMode == null || player == null || target == null) {
             return false;
         }
+        // A module attack bypasses the normal attack hook, so a sprint hidden
+        // by AntiHunger has to be shown to the server here.
+        bl.module.player.AntiHunger.showSprintToServer();
         if (Reflect.invoke(gameMode, "bald$originalAttack", player, target)) {
             return true;
         }

@@ -79,6 +79,7 @@ import bl.module.movement.Spider;
 import bl.module.movement.Sprint;
 import bl.module.movement.Step;
 import bl.module.movement.Timer;
+import bl.module.player.AntiHunger;
 import bl.module.player.AutoRespawn;
 import bl.module.player.AutoArmor;
 import bl.module.player.AutoDrainBucket;
@@ -188,6 +189,20 @@ public final class Bl {
 
     public static List<Module> modules() {
         return instance.modules;
+    }
+
+    /** True while the Nametags module replaces the vanilla player name tags. */
+    public static boolean hideVanillaNametags() {
+        Bl bl = instance;
+        if (bl == null) {
+            return false;
+        }
+        for (Module module : bl.modules) {
+            if (module instanceof Nametags nametags) {
+                return nametags.enabled;
+            }
+        }
+        return false;
     }
 
     public static Object connection() {
@@ -457,7 +472,7 @@ public final class Bl {
                 new NoSlow(), new AutoSwim(), new FastLadder(), new AntiWeb(), new Jesus(),
                 new Scaffold(), new Bridger(), new InventoryMove(), new GhostBlock(), new NoClip(), new ElytraSpeed());
         add(new AutoRespawn(), new FastPlace());
-        add(new AutoDrainBucket(), new AutoDrainWeb(), new AutoEat(), new FastEat(),
+        add(new AntiHunger(), new AutoDrainBucket(), new AutoDrainWeb(), new AutoEat(), new FastEat(),
                 new AutoTool(), new AutoArmor(), new AutoTotem(),
                 new AutoFish(), new AutoLoot(), new ChestStealer(), new AutoFillHand(), new PotionSaver());
         add(new FastBreak(), new SpeedMine(), new AutoMine(), new AutoFarm(), new TreeFeller(), new AutoReplant(),
@@ -571,6 +586,10 @@ public final class Bl {
             return;
         }
         if (instance != null) {
+            // AntiHunger keeps the server from seeing a sprint. A hit the player
+            // really makes while sprinting must still be a sprint hit, so show
+            // the hidden sprint once, before the attack packet.
+            AntiHunger.showSprintToServer();
             boolean queuedCritical = false;
             for (Module module : instance.modules) {
                 if (module instanceof Criticals criticals) {
@@ -689,6 +708,10 @@ public final class Bl {
         }
         try {
             instance.connection = bl.mc.Reflect.connectionOf(listener);
+            AntiHunger antiHunger = AntiHunger.INSTANCE;
+            if (antiHunger != null && antiHunger.onSend(packet)) {
+                return true;
+            }
             if (nudgeNoFall(packet)) {
                 return true;
             }

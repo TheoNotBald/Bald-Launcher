@@ -5,6 +5,7 @@ import java.util.Random;
 
 import bl.Bl;
 import bl.event.events.FrameEvent;
+import bl.event.events.SendPositionEvent;
 import bl.mc.Interactions;
 import bl.mc.Packets;
 import bl.mc.Reflect;
@@ -12,6 +13,7 @@ import bl.mc.Worlds;
 import bl.module.Category;
 import bl.module.Module;
 import bl.module.Setting;
+import bl.module.player.AntiHunger;
 
 /**
  * Turns attack knockback to the side with a real sprint-hit flick.
@@ -25,10 +27,23 @@ import bl.module.Setting;
  * own, so there is one rotation change per tick and the attack stays in the
  * normal action-before-movement order.</p>
  *
- * <p>Packet mode snaps the camera; Real mode slides it out over frames. In both
- * modes the Sprint hit setting starts a sprint and flushes the sprint command
- * immediately before the attack, so the server sees a sprint hit and applies
- * the extra knockback.</p>
+ * <p>Packet mode snaps the camera; Real mode slides it out over frames. In
+ * those two modes the Sprint hit setting starts a sprint and flushes the sprint
+ * command immediately before the attack, so the server sees a sprint hit and
+ * applies the extra knockback.</p>
+ *
+ * <p>Super Real mode is the hand-made version. The camera moves only through
+ * the same mouse path as a real mouse: the side angle is on the camera before
+ * the click tick ends, so the normal movement packet carries it to the server.
+ * The hit then goes out on the next tick, through the game's normal attack,
+ * with the mouse exactly on the live target. One tick is the fastest a real
+ * mouse move can do: the server cannot see the side angle before the movement
+ * packet that follows the click. The module starts the sprint at the click and
+ * again just before the hit, and sends the sprint command itself in the hit
+ * tick, before the attack packet, so the hit is a real sprint hit even when the
+ * client and server disagree about the sprint. The mouse returns to the
+ * target's body, a little under the chin; a tall mob is aimed at the same
+ * height as a player, not at its own eye height.</p>
  */
 public final class AutoKbDisplace extends Module {
 
@@ -36,26 +51,28 @@ public final class AutoKbDisplace extends Module {
 
     private static final String PACKET = "Packet";
     private static final String REAL = "Real";
+    private static final String SUPER_REAL = "Super Real";
 
     private enum Phase {
         IDLE,
         WAIT,
         REAL_OUT,
         REAL_WAIT,
-        ATTACK
+        ATTACK,
+        SR_HIT
     }
 
     private final Setting mode = setting(Setting.enumeration("Mode", PACKET,
-            List.of(PACKET, REAL)));
+            List.of(PACKET, REAL, SUPER_REAL)));
     private final Setting direction = setting(Setting.enumeration("Direction", "Left",
             List.of("Left", "Right", "Random", "Strafe")));
     private final Setting angle = setting(Setting.decimal("Angle", 90.0, 10.0, 180.0));
     private final Setting humanError = setting(Setting.decimal("Human error", 3.0, 0.0, 5.0,
-            () -> REAL.equals(mode.getEnum())));
-    private final Setting turnSpeed = setting(Setting.integer("Turn speed", 1200, 60, 7200,
-            () -> REAL.equals(mode.getEnum())));
+            this::isRealMode));
+    private final Setting turnSpeed = setting(Setting.integer("Turn speed", 1200, 60, 7200));
     private final Setting sprintHit = setting(Setting.bool("Sprint hit", true));
-    private final Setting onlySprinting = setting(Setting.bool("Only while sprinting", false));
+    private final Setting onlySprinting = setting(Setting.bool("Only while sprinting", false,
+            () -> !sprintHit.getBool()));
 
     private final Random random = new Random();
 
@@ -79,6 +96,16 @@ public final class AutoKbDisplace extends Module {
     private int phaseTicks;
     /** True when the module is holding the player's sprint key down. */
     private boolean sprintKeyForced;
+    /** True when the module is holding the player's forward key down. */
+    private boolean forwardKeyForced;
+    /** Time of the last hit this module sent, for the server cooldown. */
+    private long lastHitNanos;
+    /** Ticks spent waiting for the side-angle movement packet before the hit. */
+    private int sideWaitTicks;
+    /** Extra ticks the side angle stays on the camera before the hit. */
+    private int sideHoldTicks;
+    /** True when the hit started the sprint, so it is stopped again after it. */
+    private boolean sprintStartedAtHit;
 
     private static final int FLICK_OUT = 1;
     private static final int FLICK_BACK = 2;
@@ -93,12 +120,30 @@ public final class AutoKbDisplace extends Module {
     /** Sprint state before the click, so a forced sprint can be undone. */
     private Boolean sprintBefore;
 
+
+    // Super Real flick: a mouse-only slide, with no look packet in this mode.
+    private float sidePitch;
+    /** True once a movement packet has carried the side angle to the server. */
+    private boolean sideSent;
+    /** True when the last direct sprint start command was built and sent. */
+    private boolean lastSprintCommand;
+
     public AutoKbDisplace() {
         super("AutoKbDisplace", Category.COMBAT);
         INSTANCE = this;
         Bl.bus().subscribe(this, FrameEvent.class, event -> {
             if (enabled) {
                 frame(event.nanos);
+            }
+        });
+        // The click tick's movement packet carries the side angle. The hit
+        // waits for this event so it never goes out before the server has it.
+        // The camera check keeps a movement call that sends nothing from
+        // counting as a side-angle packet.
+        Bl.bus().subscribe(this, SendPositionEvent.class, event -> {
+            if (phase == Phase.SR_HIT
+                    && Math.abs(wrapDegrees(sideYaw - Reflect.yaw())) <= 1.0f) {
+                sideSent = true;
             }
         });
     }
@@ -116,9 +161,43 @@ public final class AutoKbDisplace extends Module {
             pendingTarget = target;
             return true;
         }
-        // Only while sprinting waits for the player's real sprint. It works
-        // with either sprint mode, and it is checked before any hit is owned.
-        if (onlySprinting.getBool() && !isSprinting(player)) {
+        if (SUPER_REAL.equals(mode.getEnum())) {
+            // Super Real holds W from the click and sends the sprint command
+            // on the hit tick, immediately before the attack packet.
+            if (!attackReady(player) || !hitCooldownReady()) {
+                // A half-charged hit resets the cooldown and makes the next
+                // hit wait. Drop this click instead; the cooldown keeps
+                // filling and the next click lands at full charge.
+                bl.AgentLog.info("[Bald Agent] KB displace click dropped: cooldown");
+                return true;
+            }
+            if (!sprintHit.getBool() && onlySprinting.getBool() && !isSprinting(player)) {
+                // Sprint hits only, and the player is not sprinting: let the
+                // normal click through instead of displacing it.
+                return false;
+            }
+            float srOffset = offset(player);
+            if (Float.isNaN(srOffset)) {
+                return false;
+            }
+            aimYaw = Reflect.yaw();
+            aimPitch = Reflect.pitch();
+            float[] srAngles = targetAngles(player, target);
+            attackYaw = srAngles[0];
+            attackPitch = srAngles[1];
+            sideYaw = normalize(attackYaw + srOffset + humanJitter());
+            pendingTarget = target;
+            // W keeps the player moving into the hit. The sprint command is not
+            // sent from the click: it goes out on the hit tick, immediately
+            // before the attack, so no stop command can land between the two.
+            pressForwardKey();
+            beginSuperReal();
+            return true;
+        }
+        // Only while sprinting applies to the player's own sprint. When Sprint
+        // hit is on the module starts the sprint itself, so this gate must not
+        // stop it while the player stands still.
+        if (!sprintHit.getBool() && onlySprinting.getBool() && !isSprinting(player)) {
             return false;
         }
         float offset = offset(player);
@@ -143,11 +222,9 @@ public final class AutoKbDisplace extends Module {
         }
         if (sprintHit.getBool()) {
             sprintBefore = isSprinting(player);
-            // Start the sprint now, two ticks before the hit, so the server
-            // already has the sprint state when the attack arrives. Sending
-            // the sprint in the same tick as the attack is what real servers
-            // reject. If the player is already sprinting, send nothing: the
-            // hit uses their own sprint.
+            // Start the sprint now, before the hit, so the server already has
+            // the sprint state when the attack arrives. If the player is
+            // already sprinting, send nothing: the hit uses their own sprint.
             if (!sprintBefore) {
                 // Use the player's own sprint keybinding, whatever key it is
                 // bound to (Caps Lock included), so the client starts the
@@ -188,6 +265,7 @@ public final class AutoKbDisplace extends Module {
         if (phase != Phase.IDLE && ++phaseTicks > 100) {
             // About five seconds with no hit. A dead target or a charge that
             // never fills must not keep eating every later click.
+            bl.AgentLog.info("[Bald Agent] KB displace flick timeout: phase=" + phase);
             restore();
             return;
         }
@@ -195,14 +273,70 @@ public final class AutoKbDisplace extends Module {
             case WAIT -> {
                 // Wait until a movement packet has carried the side yaw.
                 if (++waitTicks >= 2) {
-                    attackNow();
+                    attackNow(true);
                 }
+            }
+            case SR_HIT -> {
+                // The side angle must be on the server before the hit. The
+                // movement packet at the end of the click tick carries it, so
+                // this is normally true on the very next tick: one tick, or
+                // about 50 ms, after the click.
+                if (!sideSent) {
+                    if (sideWaitTicks++ < 3) {
+                        return;
+                    }
+                    // No movement packet carried the side angle, so a hit now
+                    // would have no side knockback. Drop it instead.
+                    bl.AgentLog.info("[Bald Agent] KB displace click dropped: no side packet");
+                    restore();
+                    return;
+                }
+                if (sideHoldTicks > 0) {
+                    // The side flick stays a moment longer, at the speed the
+                    // Turn speed setting asks for, then the mouse comes back
+                    // to the body for the hit.
+                    sideHoldTicks--;
+                    return;
+                }
+                Object livePlayer = Reflect.player();
+                float[] live = pendingTarget == null
+                        ? new float[] { attackYaw, attackPitch }
+                        : targetAngles(livePlayer, pendingTarget);
+                if (!aimMouseExactly(live[0], live[1])) {
+                    // A lost mouse path must not turn into a lost click. The
+                    // attack still goes out at the current angle.
+                    bl.AgentLog.info("[Bald Agent] KB displace aim short: want="
+                            + live[0] + " got=" + Reflect.yaw());
+                }
+                attackYaw = live[0];
+                attackPitch = live[1];
+                if (livePlayer == null || !attackReady(livePlayer)) {
+                    // Another attack used the bar between the click and this
+                    // tick. A weak hit would not get the sprint knockback.
+                    bl.AgentLog.info("[Bald Agent] KB displace click dropped: bar at hit");
+                    finish();
+                    return;
+                }
+                // Put the sprint on the server once more. A sprint hit makes
+                // the server clear its sprint after the knockback while the
+                // client keeps its own flag, so the game can skip the command.
+                // A player presses sprint again before the next hit; this is
+                // the same command, in this tick and before the attack packet.
+                if (sprintHit.getBool()) {
+                    lastSprintCommand = sprintAtHit(livePlayer);
+                }
+                attackNow(false);
             }
             case REAL_OUT -> {
                 // A broken or paused render loop must not swallow the hit.
                 if (animationStartNanos != 0L && System.nanoTime() - animationStartNanos
                         > (long) (animationDurationMs * 1_000_000.0) + 250_000_000L) {
                     applyMouseTo(sideYaw, aimPitch);
+                    if (Math.abs(wrapDegrees(sideYaw - Reflect.yaw())) > 0.3f) {
+                        // A slow frame left the slide short. The movement
+                        // packet of this tick must carry the full side angle.
+                        Reflect.applyRotation(sideYaw, aimPitch);
+                    }
                     phase = Phase.REAL_WAIT;
                 }
             }
@@ -210,9 +344,12 @@ public final class AutoKbDisplace extends Module {
                 // The slide is done. This tick's movement packet carries the
                 // exact side angle; hit on the next tick.
                 applyMouseTo(sideYaw, aimPitch);
+                if (Math.abs(wrapDegrees(sideYaw - Reflect.yaw())) > 0.3f) {
+                    Reflect.applyRotation(sideYaw, aimPitch);
+                }
                 phase = Phase.ATTACK;
             }
-            case ATTACK -> attackNow();
+            case ATTACK -> attackNow(true);
             default -> {
             }
         }
@@ -229,6 +366,42 @@ public final class AutoKbDisplace extends Module {
             frameRealOut(now);
         }
         frameVisualFlick(now);
+    }
+
+    private boolean isRealMode() {
+        String current = mode.getEnum();
+        return REAL.equals(current) || SUPER_REAL.equals(current);
+    }
+
+    /**
+     * Super Real flick setup. The side angle is put on the camera in the same
+     * call as the click: it has to be there before the tick's movement packet,
+     * so the server has it when the hit goes out on the next tick. A real
+     * mouse cannot do it faster than that.
+     */
+    private void beginSuperReal() {
+        sidePitch = clampPitch(aimPitch + (random.nextFloat() * 2.0f - 1.0f) * 0.3f);
+        // The old overshoot and tremor are gone: they needed extra frames, and
+        // those frames are the delay the click cannot afford. The random jitter
+        // already in sideYaw keeps each flick a little different.
+        aimMouseExactly(sideYaw, sidePitch);
+        sideSent = false;
+        sideWaitTicks = 0;
+        // Turn speed sets how long the side angle stays on the camera in Super
+        // Real. 7200 is the fastest, with no extra ticks; lower values hold
+        // the flick for up to two ticks before the mouse returns to the body.
+        sideHoldTicks = Math.max(0, (7200 - turnSpeed.getInt()) / 2400);
+        phaseTicks = 0;
+        phase = Phase.SR_HIT;
+        bl.AgentLog.info("[Bald Agent] KB displace flick: side=" + sideYaw
+                + " angle=" + angle.getDouble() + " hold=" + sideHoldTicks
+                + " instant=true");
+    }
+
+    /** A different small aim error on every click, in degrees. */
+    private float humanJitter() {
+        float spread = Math.max(0.35f, (float) humanError.getDouble() * 0.55f);
+        return (random.nextFloat() * 2.0f - 1.0f) * spread;
     }
 
     /** Starts the smooth camera turn that follows a real sprint hit. */
@@ -284,10 +457,12 @@ public final class AutoKbDisplace extends Module {
     private void frameRealOut(long now) {
         float progress = progress(now);
         if (progress >= 1.0f) {
-            // Land exactly on the chosen side angle. The tick that follows puts
-            // this angle in a movement packet before the hit goes out.
+            // The per-frame mouse cap can need a few extra frames on a very
+            // high Turn speed. Only hand over once the camera is really there.
             applyMouseTo(sideYaw, aimPitch);
-            phase = Phase.REAL_WAIT;
+            if (Math.abs(wrapDegrees(sideYaw - Reflect.yaw())) <= 0.3f) {
+                phase = Phase.REAL_WAIT;
+            }
             return;
         }
         float eased = smoothStep(progress);
@@ -346,37 +521,74 @@ public final class AutoKbDisplace extends Module {
         if (Math.abs(yawDelta) < 0.001f && Math.abs(pitchDelta) < 0.001f) {
             return;
         }
+        // A stutter or a paused render loop must not turn the flick into one
+        // screen-sized snap. 25 degrees on a 60 fps frame is already a fast
+        // human mouse move (1500 deg/s).
+        float maxStep = 25.0f;
+        yawDelta = Math.max(-maxStep, Math.min(maxStep, yawDelta));
+        pitchDelta = Math.max(-maxStep, Math.min(maxStep, pitchDelta));
         Reflect.applyMouseDelta(yawDelta, pitchDelta);
     }
 
     /**
-     * Sends the owed hit. The sprint command is flushed first, because the
-     * client normally sends it at the end of the tick, after the attack, and
-     * the server would then see a walking hit with no extra knockback.
+     * Moves the mouse onto an exact angle using only the game's mouse path.
+     * Each pass is capped like a fast mouse slide, so a long return takes a few
+     * passes inside the same tick.
      */
-    private void attackNow() {
+    private boolean aimMouseExactly(float yaw, float pitch) {
+        float targetYaw = normalize(yaw);
+        float targetPitch = clampPitch(pitch);
+        // A low mouse sensitivity scales every step down, so a fixed small
+        // pass count can stop short of the angle. These passes all happen in
+        // one tick and are invisible to the server.
+        for (int pass = 0; pass < 64; pass++) {
+            float yawDelta = wrapDegrees(targetYaw - Reflect.yaw());
+            float pitchDelta = targetPitch - Reflect.pitch();
+            if (Math.abs(yawDelta) <= 0.02f && Math.abs(pitchDelta) <= 0.02f) {
+                return true;
+            }
+            applyMouseTo(targetYaw, targetPitch);
+        }
+        return Math.abs(wrapDegrees(targetYaw - Reflect.yaw())) <= 0.15f
+                && Math.abs(targetPitch - Reflect.pitch()) <= 0.15f;
+    }
+
+    /**
+     * Clicks the owed hit through the game's normal attack. Super Real puts the
+     * mouse exactly on the target first, so the click lands; Packet and Real
+     * modes snap onto the target as before.
+     */
+    private void attackNow(boolean snapBack) {
         Object player = Reflect.player();
         if (player == null || pendingTarget == null || !enabled) {
             finish();
             return;
         }
-        // A sprint hit only counts when the attack is charged. Keep the side
-        // angle until the cooldown is full instead of sending a weak hit.
-        if (!attackReady(player)) {
-            return;
-        }
-        if (sprintHit.getBool()) {
-            if (!isSprinting(player)) {
-                // The client stopped the sprint during the two-tick wait.
-                // Start it again right before the hit.
-                startSprint(player);
+        if (snapBack) {
+            // Packet and Real modes wait for a full attack bar. Their Sprint
+            // hit setting starts a sprint when the player is not sprinting.
+            if (!attackReady(player)) {
+                return;
             }
-            bl.AgentLog.info("[Bald Agent] KB displace hit: sprint=" + isSprinting(player)
-                    + " side=" + sideYaw);
+            if (sprintHit.getBool()) {
+                if (!isSprinting(player)) {
+                    startSprint(player);
+                }
+                bl.AgentLog.info("[Bald Agent] KB displace hit: sprint=" + isSprinting(player)
+                        + " side=" + sideYaw);
+            }
+        } else {
+            // Super Real sends the game's normal attack. The sprint command was
+            // sent in this tick, immediately before the attack packet, so the
+            // server sees a sprint hit.
+            bl.AgentLog.info("[Bald Agent] KB displace click: sprint=" + isSprinting(player)
+                    + " sent=" + Reflect.getField(player, "wasSprinting")
+                    + " cmd=" + lastSprintCommand
+                    + " item=" + Interactions.heldItemId(player)
+                    + sprintState(player)
+                    + " side=" + sideYaw + " aim=" + attackYaw + "/" + attackPitch);
         }
-        executeDeferredAttack();
-        // Leave the camera on the target: this tick's movement packet has to
-        // carry the target-facing angle for the server's hitbox ray.
+        executeDeferredAttack(snapBack);
         finish();
     }
 
@@ -392,11 +604,103 @@ public final class AutoKbDisplace extends Module {
      * sends START_SPRINTING itself, exactly as if the player had held the key.
      */
     private void startSprint(Object player) {
+        boolean wasSprinting = isSprinting(player);
         pressSprintKey();
         Reflect.invoke(player, "setSprinting", true);
+        if (AntiHunger.hidesSprint()) {
+            // AntiHunger drops outgoing sprint commands. Let this one through
+            // before the game sends it, or the server never learns the sprint.
+            AntiHunger.allowSprintPacket();
+        }
+        // The game sends START_SPRINTING from here, but only when it thinks
+        // the server has a different state. The hit sends one more command
+        // itself, right before the attack.
         boolean sent = Reflect.invoke(player, "sendSprintingPacket");
-        bl.AgentLog.info("[Bald Agent] KB displace sprint start: sent=" + sent
-                + " keyHeld=" + isSprintKeyHeld());
+        if (!sent) {
+            // The player method may be missing on a partial patch. Send the
+            // sprint command directly so the server still sees a sprint hit.
+            sent = Packets.sprint(true);
+        }
+        if (!wasSprinting) {
+            bl.AgentLog.info("[Bald Agent] KB displace sprint start: sent=" + sent
+                    + " keyHeld=" + isSprintKeyHeld());
+        }
+    }
+
+    /**
+     * Sends one sprint start command in the hit tick. The game skips its own
+     * command when its last-sent state already says sprinting, but the server
+     * clears the sprint after every sprint hit. The sprint key is still held
+     * here, so this is the same command a re-press sends.
+     */
+    private boolean sprintAtHit(Object player) {
+        sprintStartedAtHit = !isSprinting(player);
+        pressSprintKey();
+        Reflect.invoke(player, "setSprinting", true);
+        if (AntiHunger.hidesSprint()) {
+            AntiHunger.allowSprintPacket();
+        }
+        boolean sent = Packets.sprint(true);
+        if (sent) {
+            // Mark the state as sent so the game does not send a second copy
+            // at the end of this tick.
+            Reflect.setField(player, "wasSprinting", true);
+        } else {
+            // Fall back to the game's own command if the packet failed.
+            sent = Reflect.invoke(player, "sendSprintingPacket");
+        }
+        return sent;
+    }
+
+    /** Everything the game checks before it lets the player keep sprinting. */
+    private static String sprintState(Object player) {
+        Object input = Reflect.getField(player, "input");
+        Object foodData = Reflect.call(player, "getFoodData");
+        Object foodLevel = Reflect.call(foodData, "getFoodLevel");
+        return " food=" + (foodLevel instanceof Number number ? number.intValue() : -1)
+                + " w=" + Reflect.call(input, "hasForwardImpulse")
+                + " sprintKey=" + isSprintKeyHeld()
+                + " ground=" + Worlds.onGround(player)
+                + " fly=" + Reflect.call(player, "isFallFlying")
+                + " swim=" + Reflect.call(player, "isSwimming")
+                + " ride=" + Reflect.call(player, "isPassenger")
+                + " use=" + Reflect.call(player, "isUsingItem")
+                + serverState();
+    }
+
+    /** In singleplayer, reads the server player's own sprint and attack charge. */
+    private static String serverState() {
+        Object serverPlayer = serverPlayer();
+        if (serverPlayer == null) {
+            return " server=multi";
+        }
+        return " serverSprint=" + Reflect.call(serverPlayer, "isSprinting")
+                + " serverScale=" + Reflect.call(serverPlayer, "getAttackStrengthScale", 0.5f);
+    }
+
+    /** The integrated server player in singleplayer, or null on a server. */
+    private static Object serverPlayer() {
+        Object minecraft = Reflect.instance();
+        Object server = Reflect.call(minecraft, "getSingleplayerServer");
+        if (server == null) {
+            return null;
+        }
+        Object playerList = Reflect.call(server, "getPlayerList");
+        Object players = Reflect.call(playerList, "getPlayers");
+        if (players instanceof java.util.List<?> list && !list.isEmpty()) {
+            return list.get(0);
+        }
+        return null;
+    }
+
+    /** The server's attack charge when it can be read, or null in multiplayer. */
+    private static Boolean serverAttackReady() {
+        Object serverPlayer = serverPlayer();
+        if (serverPlayer == null) {
+            return null;
+        }
+        Object scale = Reflect.call(serverPlayer, "getAttackStrengthScale", 0.5f);
+        return scale instanceof Number number ? number.floatValue() > 0.9f : null;
     }
 
     /** The sprint keybinding from the game options, matching the player's key. */
@@ -410,12 +714,29 @@ public final class AutoKbDisplace extends Module {
         return Boolean.TRUE.equals(Reflect.call(sprintBinding(), "isPressed"));
     }
 
+    /** The forward keybinding from the game options, matching the player's key. */
+    private static Object forwardBinding() {
+        Object minecraft = Reflect.instance();
+        Object options = minecraft == null ? null : Reflect.getField(minecraft, "options");
+        return options == null ? null : Reflect.getFieldAny(options, "keyUp", "forwardKey");
+    }
+
+    private static boolean isForwardKeyHeld() {
+        return Boolean.TRUE.equals(Reflect.call(forwardBinding(), "isPressed"));
+    }
+
     /** Holds the sprint key down until the hit is done. */
     private void pressSprintKey() {
-        if (sprintKeyForced || isSprintKeyHeld()) {
+        if (isSprintKeyHeld()) {
             return;
         }
-        if (Reflect.invoke(sprintBinding(), "setPressed", true)) {
+        Object key = sprintBinding();
+        if (key == null) {
+            return;
+        }
+        // The game reads the isDown field. Set that field first; the named
+        // method is only a fallback.
+        if (Reflect.setField(key, "isDown", true) || Reflect.invoke(key, "setPressed", true)) {
             sprintKeyForced = true;
         }
     }
@@ -425,13 +746,53 @@ public final class AutoKbDisplace extends Module {
             return;
         }
         sprintKeyForced = false;
-        Reflect.invoke(sprintBinding(), "setPressed", false);
+        Object key = sprintBinding();
+        if (key != null) {
+            Reflect.setField(key, "isDown", false);
+            Reflect.invoke(key, "setPressed", false);
+        }
     }
 
-    private boolean executeDeferredAttack() {
+    /** Holds W down until the hit is done, so the client keeps sprinting. */
+    private void pressForwardKey() {
+        if (isForwardKeyHeld()) {
+            return;
+        }
+        Object key = forwardBinding();
+        if (key == null) {
+            return;
+        }
+        if (Reflect.setField(key, "isDown", true) || Reflect.invoke(key, "setPressed", true)) {
+            forwardKeyForced = true;
+        }
+    }
+
+    private void releaseForwardKey() {
+        if (!forwardKeyForced) {
+            return;
+        }
+        forwardKeyForced = false;
+        Object key = forwardBinding();
+        if (key != null) {
+            Reflect.setField(key, "isDown", false);
+            Reflect.invoke(key, "setPressed", false);
+        }
+    }
+
+    /** True when the server's attack bar is full enough for a sprint hit. */
+    private boolean hitCooldownReady() {
+        Boolean server = serverAttackReady();
+        if (server != null) {
+            return server;
+        }
+        // In multiplayer the server charge cannot be read. The module's own
+        // last hit reset it, so 650 ms is enough for the bar to fill.
+        return System.nanoTime() - lastHitNanos >= 650_000_000L;
+    }
+
+    private boolean executeDeferredAttack(boolean snapBack) {
         Object player = Reflect.player();
         Object target = pendingTarget;
-        pendingTarget = null;
         if (player == null || target == null || !enabled) {
             return false;
         }
@@ -440,7 +801,11 @@ public final class AutoKbDisplace extends Module {
         float[] attackAngles = targetAngles(player, target);
         attackYaw = attackAngles[0];
         attackPitch = attackAngles[1];
-        Reflect.applyRotation(attackYaw, attackPitch);
+        if (snapBack) {
+            // Packet and Real modes snap onto the target before the hit so the
+            // movement packet after the attack carries the target angle again.
+            Reflect.applyRotation(attackYaw, attackPitch);
+        }
         // Mace fall spoofing was skipped when the click was deferred; run it
         // now, after the previous movement packet, immediately before the hit.
         MaceKill maceKill = MaceKill.INSTANCE;
@@ -492,6 +857,7 @@ public final class AutoKbDisplace extends Module {
             bl.AgentLog.info("[Bald Agent] KB displace attack failed; click dropped");
             return false;
         }
+        lastHitNanos = System.nanoTime();
         // Vanilla cancels the click's planned attack but still lets MinecraftClient
         // send its swing before this deferred attack. Grim's PacketOrderB wants
         // the animation after the attack on 1.9+, so send it now, immediately
@@ -536,9 +902,20 @@ public final class AutoKbDisplace extends Module {
             }
             sprintBefore = null;
         }
+        if (sprintStartedAtHit) {
+            // The module started this sprint for the hit only. Vanilla already
+            // clears it after a sprint hit; this also covers a hit that did
+            // not land.
+            sprintStartedAtHit = false;
+            Reflect.invoke(Reflect.player(), "setSprinting", false);
+        }
         releaseSprintKey();
+        releaseForwardKey();
         phase = Phase.IDLE;
         pendingTarget = null;
+        sideSent = false;
+        sideWaitTicks = 0;
+        sideHoldTicks = 0;
         animationStartNanos = 0L;
         animationFromPitch = 0.0f;
         animationDurationMs = 0.0f;
@@ -546,8 +923,16 @@ public final class AutoKbDisplace extends Module {
     }
 
     private void restore() {
-        if (phase != Phase.IDLE || flickStage != 0) {
-            Reflect.applyRotation(aimYaw, aimPitch);
+        if (flickStage != 0) {
+            applyMouseTo(aimYaw, aimPitch);
+        }
+        if (phase != Phase.IDLE) {
+            if (SUPER_REAL.equals(mode.getEnum())) {
+                // Super Real never writes the camera directly.
+                aimMouseExactly(aimYaw, aimPitch);
+            } else {
+                Reflect.applyRotation(aimYaw, aimPitch);
+            }
         }
         flickStage = 0;
         finish();
@@ -557,10 +942,10 @@ public final class AutoKbDisplace extends Module {
         return Boolean.TRUE.equals(Reflect.call(player, "isSprinting"));
     }
 
-    /** True when the attack cooldown is full enough for the sprint bonus. */
+    /** The attack charge the server needs before it accepts a hit (above 0.9). */
     private static boolean attackReady(Object player) {
         Object value = Reflect.call(player, "getAttackStrengthScale", 0.5f);
-        return !(value instanceof Number number) || number.floatValue() >= 0.95f;
+        return !(value instanceof Number number) || number.floatValue() > 0.9f;
     }
 
     private float[] targetAngles(Object player, Object target) {
@@ -568,7 +953,9 @@ public final class AutoKbDisplace extends Module {
             return new float[] { aimYaw, aimPitch };
         }
         double x = Worlds.coordinate(target, "getX", "x");
-        double y = Interactions.eyeY(target);
+        // Just under the chin, but never higher than a player's head height:
+        // an enderman or another tall mob is hit at the same height as a player.
+        double y = Interactions.bodyAimY(target);
         double z = Worlds.coordinate(target, "getZ", "z");
         return Interactions.anglesTo(player, x, y, z);
     }

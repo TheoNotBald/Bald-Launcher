@@ -27,6 +27,7 @@ import bl.agent.hook.SetScreenHook;
 import bl.agent.hook.StuckHook;
 import bl.agent.hook.SuggestionListHook;
 import bl.agent.hook.TickHook;
+import bl.agent.hook.PlayerNameTagHook;
 import bl.agent.hook.TimerHook;
 import bl.agent.hook.UseItemHook;
 import bl.agent.hook.UseItemOnHook;
@@ -59,6 +60,11 @@ public final class Agent {
             patcher.register(Descriptors.CLASS_PLAYER_POSITION_LOOK, new PositionCorrectionHook());
             patcher.register(Descriptors.CLASS_SEND_POSITION, new SendPositionHook());
             patcher.register(Descriptors.CLASS_RENDER_LEVEL, new RenderLevelHook());
+            // PlayerEntityRenderer: hide the vanilla 3D tag while our fixed-size
+            // overlay tag replaces it.
+            patcher.register(new String[] {
+                    "net/minecraft/client/render/entity/PlayerEntityRenderer",
+                    "net/minecraft/class_1007" }, new PlayerNameTagHook());
             patcher.register(Descriptors.CLASS_CAMERA_UPDATE, new CameraUpdateHook());
             patcher.register(Descriptors.CLASS_ENTITY_CHANGE_LOOK, new LookDirectionHook());
             patcher.register(Descriptors.CLASS_GAME_RENDER, new GameRenderHook());

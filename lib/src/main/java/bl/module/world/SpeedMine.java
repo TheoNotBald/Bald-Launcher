@@ -1,10 +1,19 @@
 package bl.module.world;
 
-import bl.mc.Reflect;
+import bl.mc.Mining;
 import bl.module.Category;
 import bl.module.Module;
 import bl.module.Setting;
 
+/**
+ * Mines blocks faster by pushing the break progress of the targeted block.
+ *
+ * <p>The progress is only raised once vanilla has moved it above zero, so the
+ * module cannot break a block the client is not already breaking (bedrock,
+ * barriers, protected blocks) and never slows a block down. {@code Break
+ * progress} is the share of the break the module keeps: 1.0 breaks the block on
+ * the next tick, 0.5 halves the mining time.
+ */
 public final class SpeedMine extends Module {
 
     private final Setting breakProgress = setting(Setting.decimal("Break progress", 1.0, 0.5, 1.0));
@@ -15,24 +24,24 @@ public final class SpeedMine extends Module {
 
     @Override
     protected void onTick() {
-        Object minecraft = Reflect.instance();
-        Object player = Reflect.player();
-        Object options = Reflect.getField(minecraft, "options");
-        Object attack = Reflect.getField(options, "keyAttack");
-        if (player == null || !Boolean.TRUE.equals(Reflect.call(attack, "isPressed"))) {
+        if (!Mining.breaking()) {
             return;
         }
-        Object hit = Reflect.getField(minecraft, "hitResult");
-        if (hit == null || !String.valueOf(Reflect.call(hit, "getType")).equals("BLOCK")) {
+        Object gameMode = Mining.gameMode();
+        if (gameMode == null) {
             return;
         }
-        Object gameMode = Reflect.getField(minecraft, "gameMode");
-        if (!Boolean.TRUE.equals(Reflect.call(gameMode, "isDestroying"))) {
+        Mining.clearDelay(gameMode);
+        float current = Mining.progress(gameMode);
+        float target = (float) breakProgress.getDouble();
+        if (current <= 0.0f || current >= target) {
             return;
         }
-        if (!Reflect.setField(gameMode, "destroyDelay", 0)
-                || !Reflect.setField(gameMode, "destroyProgress", (float) breakProgress.getDouble())) {
-            throw new IllegalStateException("Could not accelerate block breaking");
-        }
+        Mining.setProgress(gameMode, target);
+    }
+
+    @Override
+    protected void onDisable() {
+        Mining.restoreDelay();
     }
 }
