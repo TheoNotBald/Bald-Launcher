@@ -27,6 +27,7 @@ import bl.agent.hook.SetScreenHook;
 import bl.agent.hook.StuckHook;
 import bl.agent.hook.SuggestionListHook;
 import bl.agent.hook.TickHook;
+import bl.agent.hook.TitleHook;
 import bl.agent.hook.PlayerNameTagHook;
 import bl.agent.hook.TimerHook;
 import bl.agent.hook.UseItemHook;
@@ -73,6 +74,8 @@ public final class Agent {
             patcher.register(Descriptors.CLASS_EYE_HEIGHT, new EyeHeightHook());
             patcher.register(Descriptors.CLASS_ENTITY_BOUNDING_BOX, new HitboxHook());
             patcher.register(Descriptors.CLASS_OVERLAY_MESSAGE, new OverlayMessageHook());
+            patcher.register(Descriptors.CLASS_TITLE, new TitleHook());
+            patcher.register(Descriptors.CLASS_SUBTITLE, new TitleHook());
             patcher.register(Descriptors.CLASS_CHAT_MESSAGE, new ChatCommandHook());
             patcher.register(Descriptors.CLASS_KEEP_ALIVE, new KeepAliveHook());
             patcher.register(Descriptors.CLASS_PING, new ReceivePacketHook(Descriptors.PING));

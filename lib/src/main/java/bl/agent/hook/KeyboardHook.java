@@ -62,6 +62,18 @@ public final class KeyboardHook implements ClassHook {
             list.add(new InsnNode(Opcodes.RETURN));
             list.add(notMenu);
             list.add(new FrameNode(Opcodes.F_SAME, 0, null, 0, null));
+            // AutoChatGame owns the chat field while it types an answer. Consume
+            // every key so a player cannot edit the text or close the screen.
+            list.add(new VarInsnNode(Opcodes.ALOAD, eventLocal));
+            list.add(new MethodInsnNode(Opcodes.INVOKEVIRTUAL, eventClass,
+                    keyMethod[namespace], keyMethod[namespace + 2], false));
+            list.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "bl/Bl", "blockAutoChatKey",
+                    "(I)Z", false));
+            LabelNode notProtected = new LabelNode();
+            list.add(new JumpInsnNode(Opcodes.IFEQ, notProtected));
+            list.add(new InsnNode(Opcodes.RETURN));
+            list.add(notProtected);
+            list.add(new FrameNode(Opcodes.F_SAME, 0, null, 0, null));
             method.instructions.insert(list);
         }
     }

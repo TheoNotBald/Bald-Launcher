@@ -28,14 +28,20 @@ public final class ChatWatcher {
     private final Deque<Line> lines = new ArrayDeque<>();
     private final Deque<String> pending = new ArrayDeque<>();
     private Object lastSeen;
-    private long lastPollMillis = Long.MIN_VALUE;
+    // Starts at 0 rather than Long.MIN_VALUE: now - Long.MIN_VALUE overflows
+    // and would keep the first poll from ever passing the interval check.
+    private long lastPollMillis;
 
     private record Line(long at, String text) {
     }
 
+    static boolean pollDue(long now, long lastPollMillis) {
+        return now - lastPollMillis >= POLL_INTERVAL_MILLIS;
+    }
+
     /** Appends any chat that arrived since the previous poll. */
     public void poll(long now) {
-        if (now - lastPollMillis < POLL_INTERVAL_MILLIS) {
+        if (!pollDue(now, lastPollMillis)) {
             return;
         }
         lastPollMillis = now;
@@ -44,18 +50,10 @@ public final class ChatWatcher {
             return;
         }
         boolean first = lastSeen == null;
-        List<String> fresh = new ArrayList<>();
-        for (int index = messages.size() - 1; index >= 0 && fresh.size() < SCAN_LIMIT; index--) {
-            Object line = messages.get(index);
-            if (line == lastSeen) {
-                break;
-            }
-            String text = textOf(line);
-            if (text != null && !text.isEmpty()) {
-                fresh.add(text);
-            }
-        }
-        lastSeen = messages.get(messages.size() - 1);
+        // ChatHud stores the newest message at index 0, so walk from newest
+        // towards older entries until the marker from the previous poll.
+        List<String> fresh = scanNewestFirst(messages, lastSeen, SCAN_LIMIT, ChatWatcher::textOf);
+        lastSeen = messages.get(0);
         if (fresh.isEmpty()) {
             return;
         }
@@ -75,6 +73,23 @@ public final class ChatWatcher {
             lines.removeFirst();
         }
         lines.removeIf(line -> now - line.at() > BUFFER_MILLIS);
+    }
+
+    /** Fresh texts in newest-first order, stopping at the previous marker. */
+    static List<String> scanNewestFirst(List<?> messages, Object lastSeen, int limit,
+            java.util.function.Function<Object, String> extract) {
+        List<String> fresh = new ArrayList<>();
+        for (int index = 0; index < messages.size() && fresh.size() < limit; index++) {
+            Object line = messages.get(index);
+            if (line == lastSeen) {
+                break;
+            }
+            String text = extract.apply(line);
+            if (text != null && !text.isEmpty()) {
+                fresh.add(text);
+            }
+        }
+        return fresh;
     }
 
     /** Lines that arrived since the previous call, oldest first. */

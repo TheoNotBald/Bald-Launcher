@@ -66,6 +66,7 @@ public final class ClickGui {
     private Method mouseYMethod;
     private Method mouseButtonMethod;
     private Method keyCodeMethod;
+    private Method keyModifiersMethod;
     private Ui ui;
     private int namespace;
 
@@ -450,7 +451,7 @@ public final class ClickGui {
                 return false;
             }
             if (textSetting != null) {
-                return handleTextKey(key);
+                return handleTextKey(key, readModifiers(event));
             }
             if (pickerSetting != null) {
                 return handlePickerKey(key);
@@ -1004,7 +1005,11 @@ public final class ClickGui {
                 ui.text(graphics, ui.fit(setting.name, Math.max(4, width - 64)), labelX,
                         labelY, Theme.TEXT_SOFT);
                 String value = active ? textBuffer : setting.getText();
-                ui.textRight(graphics, ui.fit(value.isEmpty() ? "click to edit" : value,
+                String shown = value;
+                if (!active && !value.isEmpty() && isSecretSetting(setting)) {
+                    shown = "*".repeat(Math.min(16, value.length()));
+                }
+                ui.textRight(graphics, ui.fit(shown.isEmpty() ? "click to edit" : shown,
                         Math.max(4, width - 90)), right, labelY,
                         value.isEmpty() ? Theme.TEXT_DIM : Theme.TEXT);
                 if (active) {
@@ -1434,22 +1439,72 @@ public final class ClickGui {
         bindingSetting = null;
     }
 
-    private boolean handleTextKey(int key) {
+    private int readModifiers(Object event) {
+        if (keyModifiersMethod == null) {
+            return 0;
+        }
+        try {
+            return ((Number) keyModifiersMethod.invoke(event)).intValue();
+        } catch (Throwable error) {
+            return 0;
+        }
+    }
+
+    private boolean handleTextKey(int key, int modifiers) {
         if (key == 256 || key == 257 || key == 335) {
             commitText();
             return true;
         }
-        if (key == 259) {
+        if (key == 259 || key == 261) {
             if (!textBuffer.isEmpty()) {
                 textBuffer = textBuffer.substring(0, textBuffer.length() - 1);
             }
             return true;
         }
-        char character = textCharacter(key);
+        if (key == 86 && (modifiers & 2) != 0) {
+            appendClipboardText();
+            return true;
+        }
+        char character = textCharacter(key, (modifiers & 1) != 0);
         if (character != 0 && textBuffer.length() < textSetting.getTextLimit()) {
             textBuffer += character;
         }
         return true;
+    }
+
+    private void appendClipboardText() {
+        if (textSetting == null) {
+            return;
+        }
+        String pasted = clipboardText();
+        if (pasted == null || pasted.isEmpty()) {
+            return;
+        }
+        pasted = pasted.replace('\r', ' ').replace('\n', ' ').replace('\t', ' ')
+                .replaceAll("[\\p{Cntrl}]", "");
+        int room = textSetting.getTextLimit() - textBuffer.length();
+        if (room <= 0) {
+            return;
+        }
+        if (pasted.length() > room) {
+            pasted = pasted.substring(0, room);
+        }
+        textBuffer += pasted;
+    }
+
+    private String clipboardText() {
+        try {
+            Object keyboard = Reflect.getFieldAny(minecraft, "keyboardHandler", "keyboard");
+            if (keyboard != null) {
+                Object value = Reflect.call(keyboard, "getClipboard");
+                if (value instanceof String text) {
+                    return text;
+                }
+            }
+        } catch (Throwable ignored) {
+            // Clipboard paste is a convenience; typing still works.
+        }
+        return null;
     }
 
     private void commitText() {
@@ -1464,16 +1519,40 @@ public final class ClickGui {
         toast("Saved " + setting.name);
     }
 
-    /** Lower-case typing, so chat answers and macro commands come out as typed. */
-    private char textCharacter(int key) {
+    /**
+     * Lower-case typing by default, so chat answers and macro commands come out
+     * as typed. Shift gives capitals and the symbols API keys need, and Ctrl+V
+     * pastes the system clipboard.
+     */
+    private char textCharacter(int key, boolean shift) {
         if (key >= 65 && key <= 90) {
-            return (char) ('a' + key - 65);
+            char letter = (char) ('a' + key - 65);
+            return shift ? Character.toUpperCase(letter) : letter;
         }
         if (key >= 48 && key <= 57) {
-            return (char) key;
+            char digit = (char) key;
+            return shift ? shiftedDigit(digit) : digit;
         }
         if (key >= 320 && key <= 329) {
-            return (char) ('0' + key - 320);
+            char digit = (char) ('0' + key - 320);
+            return shift ? shiftedDigit(digit) : digit;
+        }
+        if (shift) {
+            return switch (key) {
+                case 32 -> ' ';
+                case 39 -> '"';
+                case 44 -> '<';
+                case 45, 333 -> '_';
+                case 46, 330 -> '>';
+                case 47, 331 -> '?';
+                case 59 -> ':';
+                case 61 -> '+';
+                case 91 -> '{';
+                case 92 -> '|';
+                case 93 -> '}';
+                case 96 -> '~';
+                default -> 0;
+            };
         }
         return switch (key) {
             case 32 -> ' ';
@@ -1490,6 +1569,28 @@ public final class ClickGui {
             case 96 -> '`';
             default -> 0;
         };
+    }
+
+    private static char shiftedDigit(char digit) {
+        return switch (digit) {
+            case '1' -> '!';
+            case '2' -> '@';
+            case '3' -> '#';
+            case '4' -> '$';
+            case '5' -> '%';
+            case '6' -> '^';
+            case '7' -> '&';
+            case '8' -> '*';
+            case '9' -> '(';
+            case '0' -> ')';
+            default -> digit;
+        };
+    }
+
+    private static boolean isSecretSetting(Setting setting) {
+        String name = setting.name.toLowerCase(Locale.ROOT);
+        return name.contains("api key") || name.contains("token")
+                || name.contains("password") || name.contains("secret");
     }
 
     private boolean handleSearchKey(int key) {
@@ -1818,6 +1919,17 @@ public final class ClickGui {
         mouseYMethod = findAccessor(eventType, "y", double.class);
         mouseButtonMethod = findAccessor(eventType, "button", int.class);
         keyCodeMethod = findAccessor(keyPressed.getParameterTypes()[0], "key", int.class);
+        keyModifiersMethod = null;
+        Class<?> keyEventType = keyPressed.getParameterTypes()[0];
+        List<String> modifierNames = mappedNames(keyEventType, "modifiers");
+        for (Method method : keyEventType.getMethods()) {
+            if (method.getParameterCount() == 0 && method.getReturnType() == int.class
+                    && modifierNames.contains(method.getName())) {
+                method.setAccessible(true);
+                keyModifiersMethod = method;
+                break;
+            }
+        }
 
         String screenInternal = Type.getInternalName(screenType);
         int separator = screenInternal.lastIndexOf('/');

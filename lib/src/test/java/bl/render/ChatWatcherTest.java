@@ -1,7 +1,10 @@
 package bl.render;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
@@ -39,5 +42,35 @@ final class ChatWatcherTest {
         assertFalse(ChatWatcher.mentions(null, "Steve"));
         assertFalse(ChatWatcher.mentions("someone left the game", "Steve"));
         assertFalse(ChatWatcher.mentions("Steve left", ""));
+    }
+
+    @Test
+    void firstPollIsDueWithZeroInitialTimestamp() {
+        long now = 1_700_000_000_000L;
+        assertTrue(ChatWatcher.pollDue(now, 0L));
+        assertFalse(ChatWatcher.pollDue(now, now - 50L));
+        assertTrue(ChatWatcher.pollDue(now, now - 200L));
+    }
+
+    @Test
+    void scansNewestFirstAndStopsAtPreviousMarker() {
+        Object newest = "newest";
+        Object middle = "middle";
+        Object marker = "marker";
+        Object oldest = "oldest";
+        List<Object> messages = List.of(newest, middle, marker, oldest);
+
+        List<String> fresh = ChatWatcher.scanNewestFirst(messages, marker, 40, Object::toString);
+
+        assertEquals(List.of("newest", "middle"), fresh);
+    }
+
+    @Test
+    void scanRespectsLimit() {
+        List<Object> messages = List.of("d", "c", "b", "a");
+
+        List<String> fresh = ChatWatcher.scanNewestFirst(messages, "a", 2, Object::toString);
+
+        assertEquals(List.of("d", "c"), fresh);
     }
 }

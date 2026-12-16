@@ -306,6 +306,14 @@ public final class Bl {
     }
 
     /**
+     * Entry point for the keyboard hook. While AutoChatGame types an answer it
+     * owns the chat field, so player key presses must not edit or close it.
+     */
+    public static boolean blockAutoChatKey(int key) {
+        return !destroyed && AutoChatGame.isTypingProtected();
+    }
+
+    /**
      * Raw GLFW key state. Movement keys are normally cleared while a screen is
      * open, so InventoryMove reads the physical key instead of the binding.
      */
@@ -1533,11 +1541,30 @@ public final class Bl {
         }
     }
 
+    /** Entry point for the title/subtitle hook. */
+    public static void titleMessage(Object text) {
+        if (destroyed) {
+            return;
+        }
+        try {
+            Object content = Reflect.call(text, "getString");
+            if (content instanceof String value) {
+                AutoChatGame.observeOverlay(value);
+            }
+        } catch (Throwable t) {
+            fault(t);
+        }
+    }
+
     public static void overlayMessage(Object gui, Object text, boolean animate) {
         if (destroyed) {
             return;
         }
         try {
+            Object content = Reflect.call(text, "getString");
+            if (content instanceof String value) {
+                AutoChatGame.observeOverlay(value);
+            }
             instance.gui.overlayMessage();
         } catch (Throwable t) {
             fault(t);

@@ -89,10 +89,15 @@ public final class Setting {
     }
 
     public static Setting enumeration(String name, String value, List<String> options) {
+        return enumeration(name, value, options, () -> true);
+    }
+
+    public static Setting enumeration(String name, String value, List<String> options,
+            BooleanSupplier visibility) {
         if (options == null || options.isEmpty() || !options.contains(value)) {
             throw new IllegalArgumentException("Invalid enum setting default: " + name);
         }
-        Setting setting = new Setting(name, Type.ENUM, () -> true);
+        Setting setting = new Setting(name, Type.ENUM, visibility);
         setting.choice = value;
         setting.options = List.copyOf(options);
         return setting;

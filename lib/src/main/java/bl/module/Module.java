@@ -236,7 +236,7 @@ public abstract class Module {
             Map.entry("TreeFeller", "Breaks entire trees."),
             Map.entry("FastBreak", "Breaks blocks faster."),
             Map.entry("Macros", "Sends your own chat commands from configurable keys."),
-            Map.entry("AutoChatGame", "Answers math, typing and word chat games."),
+            Map.entry("AutoChatGame", "Answers math, typing, word, fill-in, decode, trivia and multiple-choice chat games, and types the answer in chat like a player."),
             Map.entry("BotBook", "Fills and signs books in your hotbar."),
             Map.entry("PingSpoof", "Adds delay to keep-alive replies to raise ping."),
             Map.entry("AntiAfk", "Moves slightly to avoid AFK timeouts and rejoins after a disconnect."),
