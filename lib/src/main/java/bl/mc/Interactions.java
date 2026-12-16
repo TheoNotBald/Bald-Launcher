@@ -427,9 +427,14 @@ public final class Interactions {
 
     /** Distance from the player's eyes to a block centre, the reach the game uses. */
     public static double eyeDistanceToBlock(Object player, int x, int y, int z) {
-        double dx = x + 0.5 - Worlds.coordinate(player, "getX", "x");
-        double dy = y + 0.5 - eyeY(player);
-        double dz = z + 0.5 - Worlds.coordinate(player, "getZ", "z");
+        return eyeDistanceToPoint(player, x + 0.5, y + 0.5, z + 0.5);
+    }
+
+    /** Distance from the player's eyes to a world point. */
+    public static double eyeDistanceToPoint(Object player, double x, double y, double z) {
+        double dx = x - Worlds.coordinate(player, "getX", "x");
+        double dy = y - eyeY(player);
+        double dz = z - Worlds.coordinate(player, "getZ", "z");
         return Math.sqrt(dx * dx + dy * dy + dz * dz);
     }
 

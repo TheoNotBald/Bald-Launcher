@@ -201,20 +201,49 @@ public final class Worlds {
         return Types.isInstanceOf(Reflect.call(state, "getBlock"), "net/minecraft/block/CobwebBlock");
     }
 
+    /** Classifies a cell for water drain tracking. */
+    public enum WaterCell {
+        NONE,
+        WATER,
+        WATERLOGGED,
+        ICE
+    }
+
     /** True for a still water source block, not flowing water or a waterlogged block. */
     public static boolean waterSource(Object world, double x, double y, double z) {
+        return waterCell(world, x, y, z) == WaterCell.WATER;
+    }
+
+    /**
+     * Finds source water blocks plus the natural blocks that turn into one when
+     * they melt or are broken: ice and waterlogged blocks.
+     */
+    public static WaterCell waterCell(Object world, double x, double y, double z) {
         Object state = blockState(world, x, y, z);
         if (state == null) {
-            return false;
-        }
-        Object fluid = Reflect.call(state, "getFluidState");
-        Object still = fluid == null ? null : Reflect.call(fluid, "isStill");
-        if (!Boolean.TRUE.equals(still)) {
-            return false;
+            return WaterCell.NONE;
         }
         Object block = Reflect.call(state, "getBlock");
         String id = block == null ? null : IconCatalog.idOf(IconCatalog.BLOCK, block);
-        return id != null && id.equals("minecraft:water");
+        if ("minecraft:water".equals(id)) {
+            Object fluid = Reflect.call(state, "getFluidState");
+            Object still = fluid == null ? null : Reflect.call(fluid, "isStill");
+            return Boolean.TRUE.equals(still) ? WaterCell.WATER : WaterCell.NONE;
+        }
+        if ("minecraft:ice".equals(id)) {
+            return WaterCell.ICE;
+        }
+        Object fluid = Reflect.call(state, "getFluidState");
+        if (fluid == null) {
+            return WaterCell.NONE;
+        }
+        Object still = Reflect.call(fluid, "isStill");
+        if (!Boolean.TRUE.equals(still)) {
+            return WaterCell.NONE;
+        }
+        Object type = Reflect.call(fluid, "getType");
+        return Types.isInstanceOf(type, "net/minecraft/world/level/material/WaterFluid")
+                ? WaterCell.WATERLOGGED : WaterCell.NONE;
     }
 
     public static String displayName(Object entity) {

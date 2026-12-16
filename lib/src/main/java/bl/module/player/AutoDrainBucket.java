@@ -1,10 +1,8 @@
 package bl.module.player;
 
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 import bl.Bl;
 import bl.event.events.FrameEvent;
@@ -18,17 +16,14 @@ import bl.module.Setting;
 import bl.rotation.SmoothAim;
 
 /**
- * Fills an empty bucket from nearby still water sources.
+ * Drains water that players place near the player by filling an empty bucket
+ * from the source block.
  *
- * <p>Silent mode puts the source angle in the use packet for one tick and then
- * restores the camera, so nothing visibly turns. Smooth mode slides the camera
- * onto the source through {@link SmoothAim} and only clicks once the crosshair
- * is there.</p>
- *
- * <p>Water the player places themselves is remembered for a short while and
- * skipped, so an MLG water or a clutch does not get picked straight back up.
- * A water bucket leaving the hand is matched against new nearby source blocks,
- * which needs no server information and works for either hand.</p>
+ * <p>Only finite player-placed water sources are drained. Natural water and
+ * infinite sources are skipped. Silent mode puts the source angle in the use
+ * packet for one tick and then restores the camera, so nothing visibly turns.
+ * Smooth mode slides the camera onto the source through {@link SmoothAim} and
+ * only clicks once the crosshair is there.</p>
  */
 public final class AutoDrainBucket extends Module {
 
@@ -39,15 +34,8 @@ public final class AutoDrainBucket extends Module {
 
     private static final long FAILED_MEMORY_MS = 1_500L;
     private static final long SCAN_INTERVAL_MS = 200L;
-    private static final long SNAPSHOT_INTERVAL_MS = 250L;
-    private static final double SNAPSHOT_RADIUS = 5.0;
-    private static final int SNAPSHOT_DOWN = 4;
-    private static final int SNAPSHOT_UP = 2;
     private static final float AIM_TOLERANCE = 2.0f;
     private static final float AIM_RESPONSE = 0.35f;
-
-    private record Pos(int x, int y, int z) {
-    }
 
     private final Setting range = setting(Setting.decimal("Range", 4.5, 1.5, 4.5));
     private final Setting delay = setting(Setting.integer("Drain delay", 150, 0, 2000));
@@ -59,9 +47,7 @@ public final class AutoDrainBucket extends Module {
     private final Setting ignoreSelfPlaced = setting(Setting.bool("Ignore self placed", true));
 
     private final SmoothAim aim = new SmoothAim();
-    private final Set<Pos> seenWater = new HashSet<>();
-    private final Map<Pos, Long> selfPlaced = new HashMap<>();
-    private final Map<Pos, Long> failed = new HashMap<>();
+    private final Map<PlayerWaterTracker.Pos, Long> failed = new HashMap<>();
 
     private int targetX;
     private int targetY;
@@ -73,11 +59,6 @@ public final class AutoDrainBucket extends Module {
     private int previousSlot = -1;
     private long nextActionAt;
     private long nextScanAt;
-    private long lastSnapshotAt;
-    private boolean lastMainWater;
-    private boolean lastOffWater;
-    private int lastMainCount;
-    private int lastOffCount;
 
     public AutoDrainBucket() {
         super("AutoDrainBucket", Category.PLAYER);
@@ -90,40 +71,21 @@ public final class AutoDrainBucket extends Module {
 
     @Override
     protected void onEnable() {
+        PlayerWaterTracker.SHARED.activate(this);
         aim.reset();
         hasTarget = false;
         bucketSlot = -1;
         previousSlot = -1;
         nextActionAt = 0L;
         nextScanAt = 0L;
-        lastSnapshotAt = 0L;
-        selfPlaced.clear();
         failed.clear();
-        seenWater.clear();
-        Object player = Reflect.player();
-        Object world = Reflect.world();
-        if (player != null) {
-            Object main = Reflect.call(player, "getMainHandStack");
-            Object off = Reflect.call(player, "getOffHandStack");
-            lastMainWater = isWaterBucket(main);
-            lastOffWater = isWaterBucket(off);
-            lastMainCount = stackCount(main);
-            lastOffCount = stackCount(off);
-        }
-        if (player != null && world != null) {
-            seenWater.addAll(nearbyWater(world, player));
-            lastSnapshotAt = System.currentTimeMillis();
-        }
     }
 
     @Override
     protected void onDisable() {
         Object player = Reflect.player();
-        if (player != null && switchBack.getBool()
-                && previousSlot >= 0 && previousSlot != bucketSlot) {
-            Interactions.selectSlot(player, previousSlot);
-        }
-        previousSlot = -1;
+        restoreSlot(player);
+        PlayerWaterTracker.SHARED.deactivate(this);
         aim.reset();
         clearTarget();
     }
@@ -136,14 +98,13 @@ public final class AutoDrainBucket extends Module {
             return;
         }
         long now = System.currentTimeMillis();
-        trackSelfPlaced(player, world, now);
+        PlayerWaterTracker.SHARED.update(player, world, now);
         Object gameMode = Interactions.gameMode();
         if (gameMode == null || Interactions.screenOpen()) {
             return;
         }
-        prune(selfPlaced, now);
         prune(failed, now);
-        if (hasTarget && !isWater(world, targetX, targetY, targetZ)) {
+        if (hasTarget && !stillTarget(world, now)) {
             abandonTarget(player, now);
         }
         if (hasTarget) {
@@ -171,7 +132,7 @@ public final class AutoDrainBucket extends Module {
         drain(player, world, gameMode, now);
     }
 
-    /** Finds the closest source, then swaps to the first empty bucket. */
+    /** Finds the closest eligible source, then swaps to the first empty bucket. */
     private void findTarget(Object player, Object world, long now) {
         int slot = Interactions.findHotbar(player, EMPTY_BUCKET);
         if (slot < 0) {
@@ -202,11 +163,15 @@ public final class AutoDrainBucket extends Module {
                     if (sq > maxSq || sq >= bestSq) {
                         continue;
                     }
-                    Pos pos = new Pos(x, y, z);
-                    if (selfPlaced.containsKey(pos) || failed.containsKey(pos)) {
+                    PlayerWaterTracker.Pos pos = new PlayerWaterTracker.Pos(x, y, z);
+                    if (failed.containsKey(pos)) {
                         continue;
                     }
                     if (!isWater(world, x, y, z)) {
+                        continue;
+                    }
+                    if (!PlayerWaterTracker.SHARED.eligible(world, pos,
+                            ignoreSelfPlaced.getBool(), now)) {
                         continue;
                     }
                     bestSq = sq;
@@ -273,150 +238,36 @@ public final class AutoDrainBucket extends Module {
                     onGround, horizontal));
         }
         boolean filled = WATER_BUCKET.equals(Interactions.itemId(Interactions.hotbarStack(player, slot)));
-        Pos pos = new Pos(targetX, targetY, targetZ);
-        if (filled || !isWater(world, targetX, targetY, targetZ)) {
-            seenWater.remove(pos);
-            failed.remove(pos);
-        } else {
+        PlayerWaterTracker.Pos pos = new PlayerWaterTracker.Pos(targetX, targetY, targetZ);
+        if (!filled && isWater(world, targetX, targetY, targetZ)) {
             failed.put(pos, now + FAILED_MEMORY_MS);
+        } else {
+            failed.remove(pos);
         }
-        if (switchBack.getBool() && previousSlot >= 0 && previousSlot != slot) {
-            Interactions.selectSlot(player, previousSlot);
-        }
-        previousSlot = -1;
+        restoreSlot(player);
         clearTarget();
         nextActionAt = now + Math.max(0, delay.getInt());
         nextScanAt = Math.max(nextScanAt, nextActionAt);
     }
 
-    /**
-     * Detects a water bucket leaving the hand and remembers the new source it
-     * left behind. The nearby-water snapshot makes the check independent of
-     * which hand held the bucket and of the player switching slots afterwards.
-     */
-    private void trackSelfPlaced(Object player, Object world, long now) {
-        Object main = Reflect.call(player, "getMainHandStack");
-        Object off = Reflect.call(player, "getOffHandStack");
-        boolean mainWater = isWaterBucket(main);
-        boolean offWater = isWaterBucket(off);
-        int mainCount = stackCount(main);
-        int offCount = stackCount(off);
-        boolean used = (lastMainWater && (!mainWater || mainCount < lastMainCount))
-                || (lastOffWater && (!offWater || offCount < lastOffCount));
-        lastMainWater = mainWater;
-        lastOffWater = offWater;
-        lastMainCount = mainCount;
-        lastOffCount = offCount;
-        if (!ignoreSelfPlaced.getBool()) {
-            return;
+    private boolean stillTarget(Object world, long now) {
+        if (!isWater(world, targetX, targetY, targetZ)) {
+            return false;
         }
-        if (!used && now - lastSnapshotAt < SNAPSHOT_INTERVAL_MS) {
-            return;
-        }
-        Set<Pos> current = nearbyWater(world, player);
-        if (used) {
-            Pos placed = closestToLook(player, current, now);
-            if (placed == null) {
-                placed = closestToPlayer(player, current, now);
-            }
-            if (placed != null) {
-                // Keep the player's own water ignored for the rest of the session.
-                selfPlaced.put(placed, Long.MAX_VALUE);
-            }
-        }
-        seenWater.clear();
-        seenWater.addAll(current);
-        lastSnapshotAt = now;
+        PlayerWaterTracker.Pos pos = new PlayerWaterTracker.Pos(targetX, targetY, targetZ);
+        return PlayerWaterTracker.SHARED.eligible(world, pos, ignoreSelfPlaced.getBool(), now);
     }
 
-    private Pos closestToLook(Object player, Set<Pos> current, long now) {
-        double eyeX = Worlds.coordinate(player, "getX", "x");
-        double eyeY = Interactions.eyeY(player);
-        double eyeZ = Worlds.coordinate(player, "getZ", "z");
-        double yaw = Math.toRadians(Reflect.yaw());
-        double pitch = Math.toRadians(Reflect.pitch());
-        double forwardX = -Math.sin(yaw) * Math.cos(pitch);
-        double forwardY = -Math.sin(pitch);
-        double forwardZ = Math.cos(yaw) * Math.cos(pitch);
-        Pos best = null;
-        double bestScore = Double.MAX_VALUE;
-        for (Pos pos : current) {
-            if (seenWater.contains(pos) || selfPlaced.getOrDefault(pos, 0L) > now) {
-                continue;
-            }
-            double dx = pos.x + 0.5 - eyeX;
-            double dy = pos.y + 0.5 - eyeY;
-            double dz = pos.z + 0.5 - eyeZ;
-            double along = dx * forwardX + dy * forwardY + dz * forwardZ;
-            if (along <= 0.0) {
-                continue;
-            }
-            double score = dx * dx + dy * dy + dz * dz - along * along;
-            if (score < bestScore) {
-                bestScore = score;
-                best = pos;
-            }
-        }
-        return best;
-    }
-
-    private Pos closestToPlayer(Object player, Set<Pos> current, long now) {
-        double eyeX = Worlds.coordinate(player, "getX", "x");
-        double eyeY = Interactions.eyeY(player);
-        double eyeZ = Worlds.coordinate(player, "getZ", "z");
-        Pos best = null;
-        double bestSq = Double.MAX_VALUE;
-        for (Pos pos : current) {
-            if (seenWater.contains(pos) || selfPlaced.getOrDefault(pos, 0L) > now) {
-                continue;
-            }
-            double dx = pos.x + 0.5 - eyeX;
-            double dy = pos.y + 0.5 - eyeY;
-            double dz = pos.z + 0.5 - eyeZ;
-            double sq = dx * dx + dy * dy + dz * dz;
-            if (sq < bestSq) {
-                bestSq = sq;
-                best = pos;
-            }
-        }
-        return best;
-    }
-
-    private Set<Pos> nearbyWater(Object world, Object player) {
-        Set<Pos> out = new HashSet<>();
-        double eyeX = Worlds.coordinate(player, "getX", "x");
-        double eyeY = Interactions.eyeY(player);
-        double eyeZ = Worlds.coordinate(player, "getZ", "z");
-        int minX = (int) Math.floor(eyeX - SNAPSHOT_RADIUS);
-        int maxX = (int) Math.floor(eyeX + SNAPSHOT_RADIUS);
-        int minY = (int) Math.floor(eyeY) - SNAPSHOT_DOWN;
-        int maxY = (int) Math.floor(eyeY) + SNAPSHOT_UP;
-        int minZ = (int) Math.floor(eyeZ - SNAPSHOT_RADIUS);
-        int maxZ = (int) Math.floor(eyeZ + SNAPSHOT_RADIUS);
-        double maxSq = SNAPSHOT_RADIUS * SNAPSHOT_RADIUS;
-        for (int y = minY; y <= maxY; y++) {
-            double dy = y + 0.5 - eyeY;
-            for (int x = minX; x <= maxX; x++) {
-                double dx = x + 0.5 - eyeX;
-                for (int z = minZ; z <= maxZ; z++) {
-                    double dz = z + 0.5 - eyeZ;
-                    if (dx * dx + dy * dy + dz * dz > maxSq) {
-                        continue;
-                    }
-                    if (isWater(world, x, y, z)) {
-                        out.add(new Pos(x, y, z));
-                    }
-                }
-            }
-        }
-        return out;
-    }
-
-    private void abandonTarget(Object player, long now) {
-        if (switchBack.getBool() && previousSlot >= 0 && previousSlot != bucketSlot) {
+    private void restoreSlot(Object player) {
+        if (player != null && switchBack.getBool()
+                && previousSlot >= 0 && previousSlot != bucketSlot) {
             Interactions.selectSlot(player, previousSlot);
         }
         previousSlot = -1;
+    }
+
+    private void abandonTarget(Object player, long now) {
+        restoreSlot(player);
         clearTarget();
         nextActionAt = now + Math.min(delay.getInt(), 250);
         nextScanAt = Math.max(nextScanAt, nextActionAt);
@@ -436,16 +287,7 @@ public final class AutoDrainBucket extends Module {
         return Worlds.waterSource(world, x + 0.5, y + 0.5, z + 0.5);
     }
 
-    private static boolean isWaterBucket(Object stack) {
-        return WATER_BUCKET.equals(Interactions.itemId(stack));
-    }
-
-    private static int stackCount(Object stack) {
-        Object count = Reflect.call(stack, "getCount");
-        return count instanceof Number number ? number.intValue() : 0;
-    }
-
-    private static void prune(Map<Pos, Long> map, long now) {
+    private static void prune(Map<PlayerWaterTracker.Pos, Long> map, long now) {
         map.entrySet().removeIf(entry -> entry.getValue() <= now);
     }
 }

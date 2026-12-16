@@ -9,6 +9,7 @@ import bl.event.events.SendPositionEvent;
 import bl.mc.Interactions;
 import bl.mc.Packets;
 import bl.mc.Reflect;
+import bl.mc.Types;
 import bl.mc.Worlds;
 import bl.module.Category;
 import bl.module.Module;
@@ -38,12 +39,15 @@ import bl.module.player.AntiHunger;
  * The hit then goes out on the next tick, through the game's normal attack,
  * with the mouse exactly on the live target. One tick is the fastest a real
  * mouse move can do: the server cannot see the side angle before the movement
- * packet that follows the click. The module starts the sprint at the click and
- * again just before the hit, and sends the sprint command itself in the hit
- * tick, before the attack packet, so the hit is a real sprint hit even when the
- * client and server disagree about the sprint. The mouse returns to the
- * target's body, a little under the chin; a tall mob is aimed at the same
- * height as a player, not at its own eye height.</p>
+ * packet that follows the click. The module starts the sprint on the click
+ * tick, a full tick before the attack, so the server has the sprint first. If
+ * the player is already sprinting, it sends STOP_SPRINTING then START_SPRINTING,
+ * because a sprint hit clears the server's sprint while the client keeps its
+ * own flag (MC-69459), and a lone START looks like a duplicate command. After
+ * a hit while sprinting, it sends the same pair again so the next hit is a
+ * sprint hit without any extra tick. The mouse returns to the target's body, a
+ * little under the chin; a tall mob is aimed at the same height as a player,
+ * not at its own eye height.</p>
  */
 public final class AutoKbDisplace extends Module {
 
@@ -98,14 +102,12 @@ public final class AutoKbDisplace extends Module {
     private boolean sprintKeyForced;
     /** True when the module is holding the player's forward key down. */
     private boolean forwardKeyForced;
-    /** Time of the last hit this module sent, for the server cooldown. */
-    private long lastHitNanos;
     /** Ticks spent waiting for the side-angle movement packet before the hit. */
     private int sideWaitTicks;
     /** Extra ticks the side angle stays on the camera before the hit. */
     private int sideHoldTicks;
-    /** True when the hit started the sprint, so it is stopped again after it. */
-    private boolean sprintStartedAtHit;
+    /** True when the click-tick sprint command was built and sent. */
+    private boolean sprintCommandSent;
 
     private static final int FLICK_OUT = 1;
     private static final int FLICK_BACK = 2;
@@ -127,6 +129,12 @@ public final class AutoKbDisplace extends Module {
     private boolean sideSent;
     /** True when the last direct sprint start command was built and sent. */
     private boolean lastSprintCommand;
+    /** True after a Super Real click until its deferred attack sends its own swing. */
+    private boolean suppressClickSwing;
+    /** Tick on which a dropped click's leftover swing packet must be dropped. */
+    private int dropSuppressTick = -1;
+    /** Client tick counter for one-tick packet drops. */
+    private int clientTicks;
 
     public AutoKbDisplace() {
         super("AutoKbDisplace", Category.COMBAT);
@@ -141,6 +149,17 @@ public final class AutoKbDisplace extends Module {
         // The camera check keeps a movement call that sends nothing from
         // counting as a side-angle packet.
         Bl.bus().subscribe(this, SendPositionEvent.class, event -> {
+            if (phase == Phase.SR_HIT && sprintHit.getBool() && sprintCommandSent) {
+                // The game checks sprint again just before it sends movement.
+                // Pressing W into the target can stop the client sprint for
+                // that tick and send STOP right after the click-tick START.
+                // Hold the sprint state through this movement packet instead.
+                Object player = Reflect.player();
+                if (player != null) {
+                    Reflect.invoke(player, "setSprinting", true);
+                    Reflect.setFieldAny(player, true, "lastSprinting", "wasSprinting");
+                }
+            }
             if (phase == Phase.SR_HIT
                     && Math.abs(wrapDegrees(sideYaw - Reflect.yaw())) <= 1.0f) {
                 sideSent = true;
@@ -162,12 +181,16 @@ public final class AutoKbDisplace extends Module {
             return true;
         }
         if (SUPER_REAL.equals(mode.getEnum())) {
-            // Super Real holds W from the click and sends the sprint command
-            // on the hit tick, immediately before the attack packet.
-            if (!attackReady(player) || !hitCooldownReady()) {
+            // Super Real holds W and starts the sprint on the click tick, so
+            // the client's own packets carry the sprint to the server before
+            // the attack goes out on the next tick.
+            if (!attackReady(player)) {
                 // A half-charged hit resets the cooldown and makes the next
                 // hit wait. Drop this click instead; the cooldown keeps
-                // filling and the next click lands at full charge.
+                // filling and the next click lands at full charge. Vanilla
+                // still swings after this cancelled click, so drop that swing
+                // packet too: on the server a swing resets the attack charge.
+                dropSuppressTick = clientTicks;
                 bl.AgentLog.info("[Bald Agent] KB displace click dropped: cooldown");
                 return true;
             }
@@ -187,10 +210,17 @@ public final class AutoKbDisplace extends Module {
             attackPitch = srAngles[1];
             sideYaw = normalize(attackYaw + srOffset + humanJitter());
             pendingTarget = target;
-            // W keeps the player moving into the hit. The sprint command is not
-            // sent from the click: it goes out on the hit tick, immediately
-            // before the attack, so no stop command can land between the two.
+            // The click is cancelled here, but the game still sends its own
+            // hand-swing packet after the hook returns. On the server a swing
+            // resets the attack charge, so drop every swing until the deferred
+            // attack sends its attack packet and its own swing.
+            suppressClickSwing = true;
+            // W keeps the player moving into the hit. The sprint command goes
+            // out on the click tick, a full tick before the attack, so the
+            // server has the sprint first. A command that shares the attack
+            // tick breaks packet order on strict servers.
             pressForwardKey();
+            startClickSprint(player);
             beginSuperReal();
             return true;
         }
@@ -262,6 +292,7 @@ public final class AutoKbDisplace extends Module {
 
     @Override
     protected void onTick() {
+        clientTicks++;
         if (phase != Phase.IDLE && ++phaseTicks > 100) {
             // About five seconds with no hit. A dead target or a charge that
             // never fills must not keep eating every later click.
@@ -317,13 +348,15 @@ public final class AutoKbDisplace extends Module {
                     finish();
                     return;
                 }
-                // Put the sprint on the server once more. A sprint hit makes
-                // the server clear its sprint after the knockback while the
-                // client keeps its own flag, so the game can skip the command.
-                // A player presses sprint again before the next hit; this is
-                // the same command, in this tick and before the attack packet.
-                if (sprintHit.getBool()) {
-                    lastSprintCommand = sprintAtHit(livePlayer);
+                // The server already has the sprint from the click tick. If
+                // the client lost its own flag, restore only the local state:
+                // a sprint command in the attack tick is invalid packet order.
+                if (sprintHit.getBool() && !isSprinting(livePlayer)) {
+                    pressSprintKey();
+                    Reflect.invoke(livePlayer, "setSprinting", true);
+                    if (sprintCommandSent) {
+                        Reflect.setFieldAny(livePlayer, true, "lastSprinting", "wasSprinting");
+                    }
                 }
                 attackNow(false);
             }
@@ -358,7 +391,24 @@ public final class AutoKbDisplace extends Module {
     @Override
     protected void onDisable() {
         pendingTarget = null;
+        dropSuppressTick = -1;
         restore();
+    }
+
+    /**
+     * Entry point for the outgoing-packet hook. A cancelled Super Real click
+     * must not send its leftover hand swing, because the server resets the
+     * attack charge on a swing and the deferred hit would lose its sprint
+     * bonus. The deferred hit's own swing is allowed once the swing is re-enabled.
+     */
+    public boolean shouldSuppressSwing(Object packet) {
+        if (!enabled || packet == null) {
+            return false;
+        }
+        if (!suppressClickSwing && dropSuppressTick != clientTicks) {
+            return false;
+        }
+        return Types.isInstanceOf(packet, "net/minecraft/network/packet/c2s/play/HandSwingC2SPacket");
     }
 
     private void frame(long now) {
@@ -578,11 +628,11 @@ public final class AutoKbDisplace extends Module {
                         + " side=" + sideYaw);
             }
         } else {
-            // Super Real sends the game's normal attack. The sprint command was
-            // sent in this tick, immediately before the attack packet, so the
-            // server sees a sprint hit.
+            // Super Real sends the game's normal attack. The sprint started on
+            // the click tick, so the server had its own sprint command before
+            // this attack packet.
             bl.AgentLog.info("[Bald Agent] KB displace click: sprint=" + isSprinting(player)
-                    + " sent=" + Reflect.getField(player, "wasSprinting")
+                    + " lastSprinting=" + Reflect.getFieldAny(player, "lastSprinting", "wasSprinting")
                     + " cmd=" + lastSprintCommand
                     + " item=" + Interactions.heldItemId(player)
                     + sprintState(player)
@@ -597,6 +647,61 @@ public final class AutoKbDisplace extends Module {
         Object packet = Packets.look(yaw, pitch, Worlds.onGround(player),
                 Boolean.TRUE.equals(Reflect.getField(player, "horizontalCollision")));
         Packets.send(packet);
+    }
+
+    /**
+     * Starts the sprint on the click tick, the way a player does before a hit.
+     * An already-sprinting player gets STOP then START, because the last
+     * sprint hit cleared the server's sprint while the client kept its own
+     * flag. The game's own last-sent flag is kept in sync, so the movement
+     * packet at the end of the tick does not send a duplicate command.
+     */
+    private void startClickSprint(Object player) {
+        if (!sprintHit.getBool()) {
+            return;
+        }
+        sprintBefore = isSprinting(player);
+        pressSprintKey();
+        Reflect.invoke(player, "setSprinting", true);
+        // A sprint hit clears the server's sprint while the client keeps its
+        // own flag (MC-69459). The next START then looks like a duplicate to
+        // strict servers and anticheats, and is dropped. Resetting with STOP
+        // then START makes the server and its checks accept the sprint again.
+        // The client's last-sent flag is updated too, so the game does not
+        // send a second copy at the end of this tick.
+        boolean sent;
+        if (Boolean.TRUE.equals(sprintBefore)) {
+            boolean stopped = sendSprintCommand(player, false);
+            boolean started = sendSprintCommand(player, true);
+            sent = stopped && started;
+        } else {
+            sent = sendSprintCommand(player, true);
+            if (!sent) {
+                // Fallback for a changed runtime: let the game send its own
+                // START, as if the flag had just changed.
+                Reflect.setFieldAny(player, false, "lastSprinting", "wasSprinting");
+                sent = Reflect.invoke(player, "sendSprintingPacket") && isSprinting(player);
+            }
+        }
+        sprintCommandSent = sent;
+        lastSprintCommand = sent;
+        bl.AgentLog.info("[Bald Agent] KB displace click sprint: sent=" + sent
+                + " before=" + sprintBefore
+                + " keyHeld=" + isSprintKeyHeld()
+                + " sprinting=" + isSprinting(player));
+    }
+
+    /** Sends one sprint command and keeps the client's last-sent state in sync. */
+    private static boolean sendSprintCommand(Object player, boolean start) {
+        if (AntiHunger.hidesSprint() && start) {
+            // AntiHunger drops sprint starts. Let each deliberate one pass.
+            AntiHunger.allowSprintPacket();
+        }
+        boolean sent = Packets.sprint(start);
+        if (sent) {
+            Reflect.setFieldAny(player, start, "lastSprinting", "wasSprinting");
+        }
+        return sent;
     }
 
     /**
@@ -625,31 +730,6 @@ public final class AutoKbDisplace extends Module {
             bl.AgentLog.info("[Bald Agent] KB displace sprint start: sent=" + sent
                     + " keyHeld=" + isSprintKeyHeld());
         }
-    }
-
-    /**
-     * Sends one sprint start command in the hit tick. The game skips its own
-     * command when its last-sent state already says sprinting, but the server
-     * clears the sprint after every sprint hit. The sprint key is still held
-     * here, so this is the same command a re-press sends.
-     */
-    private boolean sprintAtHit(Object player) {
-        sprintStartedAtHit = !isSprinting(player);
-        pressSprintKey();
-        Reflect.invoke(player, "setSprinting", true);
-        if (AntiHunger.hidesSprint()) {
-            AntiHunger.allowSprintPacket();
-        }
-        boolean sent = Packets.sprint(true);
-        if (sent) {
-            // Mark the state as sent so the game does not send a second copy
-            // at the end of this tick.
-            Reflect.setField(player, "wasSprinting", true);
-        } else {
-            // Fall back to the game's own command if the packet failed.
-            sent = Reflect.invoke(player, "sendSprintingPacket");
-        }
-        return sent;
     }
 
     /** Everything the game checks before it lets the player keep sprinting. */
@@ -691,16 +771,6 @@ public final class AutoKbDisplace extends Module {
             return list.get(0);
         }
         return null;
-    }
-
-    /** The server's attack charge when it can be read, or null in multiplayer. */
-    private static Boolean serverAttackReady() {
-        Object serverPlayer = serverPlayer();
-        if (serverPlayer == null) {
-            return null;
-        }
-        Object scale = Reflect.call(serverPlayer, "getAttackStrengthScale", 0.5f);
-        return scale instanceof Number number ? number.floatValue() > 0.9f : null;
     }
 
     /** The sprint keybinding from the game options, matching the player's key. */
@@ -779,17 +849,6 @@ public final class AutoKbDisplace extends Module {
         }
     }
 
-    /** True when the server's attack bar is full enough for a sprint hit. */
-    private boolean hitCooldownReady() {
-        Boolean server = serverAttackReady();
-        if (server != null) {
-            return server;
-        }
-        // In multiplayer the server charge cannot be read. The module's own
-        // last hit reset it, so 650 ms is enough for the bar to fill.
-        return System.nanoTime() - lastHitNanos >= 650_000_000L;
-    }
-
     private boolean executeDeferredAttack(boolean snapBack) {
         Object player = Reflect.player();
         Object target = pendingTarget;
@@ -857,12 +916,21 @@ public final class AutoKbDisplace extends Module {
             bl.AgentLog.info("[Bald Agent] KB displace attack failed; click dropped");
             return false;
         }
-        lastHitNanos = System.nanoTime();
-        // Vanilla cancels the click's planned attack but still lets MinecraftClient
-        // send its swing before this deferred attack. Grim's PacketOrderB wants
-        // the animation after the attack on 1.9+, so send it now, immediately
-        // after the attack packet and before any other action.
+        // The cancelled click's swing was dropped so the server kept the full
+        // attack charge for this hit. Send the one real swing now, after the
+        // attack packet, so it resets the charge only after the hit.
+        suppressClickSwing = false;
         Worlds.swingMainHand(player);
+        // A sprint hit clears the server's sprint while a still-sprinting
+        // client keeps its own flag. Reset it right after the hit (and swing)
+        // so the next click is a sprint hit too, with no extra tick of delay.
+        if (!snapBack && sprintHit.getBool() && sprintCommandSent
+                && Boolean.TRUE.equals(sprintBefore) && isSprinting(player)) {
+            boolean stopped = sendSprintCommand(player, false);
+            boolean started = sendSprintCommand(player, true);
+            bl.AgentLog.info("[Bald Agent] KB displace sprint rearm: stopped=" + stopped
+                    + " started=" + started + " sprinting=" + isSprinting(player));
+        }
         // AutoStun was armed by the click and needs its follow-up hook now that
         // the first hit has actually gone out.
         AutoStun stun = AutoStun.INSTANCE;
@@ -898,17 +966,16 @@ public final class AutoKbDisplace extends Module {
         phaseTicks = 0;
         if (sprintBefore != null) {
             if (!sprintBefore) {
+                // The client was not sprinting before the click. Vanilla will
+                // send STOP at the end of this tick because the last-sent flag
+                // is still true from the click-tick START.
                 Reflect.invoke(Reflect.player(), "setSprinting", false);
             }
             sprintBefore = null;
         }
-        if (sprintStartedAtHit) {
-            // The module started this sprint for the hit only. Vanilla already
-            // clears it after a sprint hit; this also covers a hit that did
-            // not land.
-            sprintStartedAtHit = false;
-            Reflect.invoke(Reflect.player(), "setSprinting", false);
-        }
+        sprintCommandSent = false;
+        suppressClickSwing = false;
+        dropSuppressTick = -1;
         releaseSprintKey();
         releaseForwardKey();
         phase = Phase.IDLE;

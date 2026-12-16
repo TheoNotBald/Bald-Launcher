@@ -599,6 +599,16 @@ public final class Bl {
             // the hidden sprint once, before the attack packet.
             AntiHunger.showSprintToServer();
             boolean queuedCritical = false;
+            AutoStun autoStun = AutoStun.INSTANCE;
+            if (autoStun != null && autoStun.isDelegatingClick()) {
+                // AutoStun Super Real is sending its own normal click. Let the
+                // vanilla attack run without another module taking it over.
+                if (gameMode == null
+                        || !bl.mc.Reflect.invoke(gameMode, "bald$originalAttack", player, target)) {
+                    throw new IllegalStateException("Could not invoke original Minecraft attack method");
+                }
+                return;
+            }
             for (Module module : instance.modules) {
                 if (module instanceof Criticals criticals) {
                     if (criticals.isExecutingQueuedAttack()) {
@@ -617,17 +627,25 @@ public final class Bl {
             }
             net.minecraft.entity.Entity maceTarget = target instanceof net.minecraft.entity.Entity entity
                     ? entity : null;
-            AttributeSwap attributeSwap = AttributeSwap.INSTANCE;
-            if (attributeSwap != null) {
-                attributeSwap.beforeAttack(player, maceTarget);
-            }
             AutoKbDisplace kbDisplace = AutoKbDisplace.INSTANCE;
-            boolean deferredKb = kbDisplace != null
-                    && kbDisplace.beforeAttack(player, maceTarget);
-            AutoStun autoStun = AutoStun.INSTANCE;
-            if (autoStun != null) {
+            boolean kbBusy = kbDisplace != null && kbDisplace.isTurning();
+            // Do not swap items while a deferred hit is waiting for its attack
+            // bar: a main-hand change resets the charge and turns the hit into
+            // a weak, non-sprint hit.
+            AttributeSwap attributeSwap = AttributeSwap.INSTANCE;
+            boolean attributeSwapped = !kbBusy && attributeSwap != null
+                    && attributeSwap.beforeAttack(player, maceTarget);
+            // AutoStun runs first so its axe swap does not reset the charge
+            // behind a deferred AutoKbDisplace hit. When AutoStun has prepared
+            // this click, its own first attack goes out now.
+            boolean stunArmed = false;
+            if (!kbBusy && autoStun != null) {
                 autoStun.beforeAttack(player, maceTarget);
+                stunArmed = autoStun.isHandlingClick();
             }
+            boolean skipKb = !kbBusy && (stunArmed || attributeSwapped);
+            boolean deferredKb = kbDisplace != null && !skipKb
+                    && kbDisplace.beforeAttack(player, maceTarget);
             if (deferredKb) {
                 // AutoKbDisplace owns the hit now. Packet mode sends it on the
                 // next tick after the normal movement packet carried the side
@@ -660,9 +678,9 @@ public final class Bl {
                 throw new IllegalStateException("Could not invoke original Minecraft attack method");
             }
         } finally {
-            AutoStun autoStun = AutoStun.INSTANCE;
-            if (autoStun != null) {
-                autoStun.afterAttack(player);
+            AutoStun stunAfter = AutoStun.INSTANCE;
+            if (stunAfter != null) {
+                stunAfter.afterAttack(player);
             }
         }
     }
@@ -672,15 +690,6 @@ public final class Bl {
      * offhand use while ShieldImportance is on, so the shield comes up and the
      * throw never starts; the use packet is sent inside the call it replaces.
      */
-    /**
-     * Called from the vanilla block-breaking handler before it can abort a break
-     * that AutoDrainWeb started itself.
-     */
-    public static boolean skipBlockBreaking() {
-        AutoDrainWeb web = AutoDrainWeb.INSTANCE;
-        return web != null && web.holdsBreak();
-    }
-
     public static Object useItemIntercept(Object gameMode, Object player, Object hand) {
         try {
             ShieldImportance shield = ShieldImportance.INSTANCE;
@@ -716,6 +725,10 @@ public final class Bl {
         }
         try {
             instance.connection = bl.mc.Reflect.connectionOf(listener);
+            AutoKbDisplace kbDisplace = AutoKbDisplace.INSTANCE;
+            if (kbDisplace != null && kbDisplace.shouldSuppressSwing(packet)) {
+                return true;
+            }
             AntiHunger antiHunger = AntiHunger.INSTANCE;
             if (antiHunger != null && antiHunger.onSend(packet)) {
                 return true;
@@ -811,6 +824,10 @@ public final class Bl {
             return false;
         }
         try {
+            AutoKbDisplace kbDisplace = AutoKbDisplace.INSTANCE;
+            if (kbDisplace != null && kbDisplace.shouldSuppressSwing(packet)) {
+                return true;
+            }
             SendPacketEvent event = new SendPacketEvent(connection, packet);
             instance.bus.post(event);
             return event.cancelled;

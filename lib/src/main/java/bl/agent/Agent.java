@@ -5,7 +5,6 @@ import bl.AgentLog;
 import java.lang.instrument.Instrumentation;
 
 import bl.agent.hook.AttackHook;
-import bl.agent.hook.BlockBreakingHook;
 import bl.agent.hook.CameraUpdateHook;
 import bl.agent.hook.ChatCommandHook;
 import bl.agent.hook.CriticalAttackHook;
@@ -44,7 +43,6 @@ public final class Agent {
         try {
             Patcher patcher = new Patcher();
             patcher.register(Descriptors.CLASS_MINECRAFT, new TickHook());
-            patcher.register(Descriptors.CLASS_MINECRAFT, new BlockBreakingHook());
             patcher.register(Descriptors.CLASS_KEYBOARD_KEY_PRESS, new KeyboardHook());
             patcher.register(Descriptors.CLASS_MINECRAFT_SET_SCREEN, new SetScreenHook());
             patcher.register(Descriptors.CLASS_PLAYER_ATTACK, new AttackHook());
