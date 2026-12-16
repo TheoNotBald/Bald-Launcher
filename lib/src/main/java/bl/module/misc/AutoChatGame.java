@@ -1024,8 +1024,12 @@ public final class AutoChatGame extends Module {
         if (!useAi.getBool() || pendingAnswer != null) {
             return false;
         }
-        String line = stripBrandPrefix(clean(message));
-        if (line.isEmpty() || isPlayerChat(line)) {
+        String cleaned = clean(message);
+        if (cleaned.isEmpty() || isPlayerChat(cleaned)) {
+            return false;
+        }
+        String line = stripBrandPrefix(cleaned);
+        if (line.isEmpty()) {
             return false;
         }
         String lower = line.toLowerCase(Locale.ROOT);
@@ -1533,8 +1537,12 @@ public final class AutoChatGame extends Module {
         if (reply != null) {
             return null;
         }
-        String line = stripBrandPrefix(clean(message));
-        if (line.isEmpty() || isPlayerChat(line)) {
+        String cleaned = clean(message);
+        if (cleaned.isEmpty() || isPlayerChat(cleaned)) {
+            return null;
+        }
+        String line = stripBrandPrefix(cleaned);
+        if (line.isEmpty()) {
             return null;
         }
         String lower = line.toLowerCase(Locale.ROOT);
