@@ -150,6 +150,10 @@ class ChatAiClientTest {
         options.put("B", "Jupiter");
         options.put("C", "Mars");
         options.put("D", "Venus");
+        options.put("E", "Mercury");
+        options.put("F", "Saturn");
+        options.put("G", "Neptune");
+        options.put("H", "Uranus");
 
         assertEquals("B", ChatAiClient.sanitizeChoice("B", options));
         assertEquals("B", ChatAiClient.sanitizeChoice("B. Jupiter", options));
@@ -157,7 +161,10 @@ class ChatAiClientTest {
         assertEquals("B", ChatAiClient.sanitizeChoice("The answer is B.", options));
         assertEquals("B", ChatAiClient.sanitizeChoice("Jupiter", options));
         assertEquals("B", ChatAiClient.sanitizeChoice("jupiter.", options));
-        assertNull(ChatAiClient.sanitizeChoice("E", options));
+        assertEquals("F", ChatAiClient.sanitizeChoice("F", options));
+        assertEquals("F", ChatAiClient.sanitizeChoice("F. Saturn", options));
+        assertEquals("H", ChatAiClient.sanitizeChoice("Option H", options));
+        assertNull(ChatAiClient.sanitizeChoice("I", options));
         assertNull(ChatAiClient.sanitizeChoice("Banana", options));
         assertNull(ChatAiClient.sanitizeChoice("NONE", options));
     }

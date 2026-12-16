@@ -436,12 +436,11 @@ final class ChatAiClient {
         text = stripWrapping(text);
         if (!text.isEmpty()) {
             char first = Character.toUpperCase(text.charAt(0));
-            if (first >= 'A' && first <= 'E'
-                    && (text.length() == 1 || !Character.isLetterOrDigit(text.charAt(1)))) {
-                String letter = String.valueOf(first);
-                if (options.containsKey(letter)) {
-                    return letter;
-                }
+            String letter = String.valueOf(first);
+            if (first >= 'A' && first <= 'Z'
+                    && (text.length() == 1 || !Character.isLetterOrDigit(text.charAt(1)))
+                    && options.containsKey(letter)) {
+                return letter;
             }
         }
         String normalized = normalize(text);

@@ -217,6 +217,18 @@ class AutoChatGameTest {
     }
 
     @Test
+    void answersCommonMinecraftFactQuestionsCorrectly() {
+        AutoChatGame game = new AutoChatGame();
+        assertEquals("319", game.solve("What is the highest Y level in the Overworld?", 1_000L));
+        assertEquals("319", game.solve("What is the highest Y level in Minecraft?", 1_001L));
+        assertEquals("Repairing elytra", game.solve("What are phantom membranes used for?", 1_002L));
+        assertEquals("Craft from blaze rods", game.solve("How do you get blaze powder?", 1_003L));
+        assertEquals("Beds and food", game.solve("What do villagers need to breed?", 1_004L));
+        assertEquals("Beds and food",
+                game.solve("What do two villagers need before they will breed?", 1_005L));
+    }
+
+    @Test
     void answersMultipleChoiceTriviaAndMath() {
         AutoChatGame trivia = new AutoChatGame();
         assertNull(trivia.solve("MULTIPLE CHOICE", 1_000L));

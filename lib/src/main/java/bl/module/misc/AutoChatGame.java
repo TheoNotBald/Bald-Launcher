@@ -3348,7 +3348,7 @@ public final class AutoChatGame extends Module {
                 "Which effect does an active conduit give you?");
         addTrivia(list, new String[] { "Eye of ender" },
                 "What do you throw into the End portal frame to activate it?");
-        addTrivia(list, new String[] { "Beds" },
+        addTrivia(list, new String[] { "Beds and food" },
                 "What do two villagers need before they will breed?");
         addTrivia(list, new String[] { "Cherry grove" },
                 "Which biome, added in 1.20, is full of pink trees?");
@@ -3979,7 +3979,7 @@ public final class AutoChatGame extends Module {
         addTrivia(list, new String[] { "16 by 16 blocks" }, "What is the size of a chunk?");
         addTrivia(list, new String[] { "384" },
                 "How many blocks tall is the Overworld?", "How tall is the Overworld in blocks?");
-        addTrivia(list, new String[] { "320" }, "What is the highest Y level in the Overworld?",
+        addTrivia(list, new String[] { "319" }, "What is the highest Y level in the Overworld?",
                 "What is the highest Y level in Minecraft?");
         addTrivia(list, new String[] { "3" },
                 "How many days without sleep do phantoms spawn?",
@@ -3991,7 +3991,8 @@ public final class AutoChatGame extends Module {
                 "How do you scare phantoms?");
         addTrivia(list, new String[] { "Phantom membrane" }, "What do phantoms drop?");
         addTrivia(list, new String[] { "Phantom membranes" },
-                "How do you repair elytra?", "How do you repair an elytra?",
+                "How do you repair elytra?", "How do you repair an elytra?");
+        addTrivia(list, new String[] { "Repairing elytra" },
                 "What are phantom membranes used for?");
         addTrivia(list, new String[] { "Creepers and phantoms" }, "What do cats scare?");
         addTrivia(list, new String[] { "Bamboo" }, "What do pandas eat?");
@@ -4017,7 +4018,7 @@ public final class AutoChatGame extends Module {
         addTrivia(list, new String[] { "Feed it seeds" }, "How do you tame a parrot?");
         addTrivia(list, new String[] { "Ride it" }, "How do you tame a horse?");
         addTrivia(list, new String[] { "Beds and food" }, "How do you breed villagers?");
-        addTrivia(list, new String[] { "Beds" }, "What do villagers need to breed?");
+        addTrivia(list, new String[] { "Beds and food" }, "What do villagers need to breed?");
         addTrivia(list, new String[] { "No" }, "Can villagers breed without beds?");
         addTrivia(list, new String[] { "Yes" }, "Do villagers need beds to breed?",
                 "Do villagers need food to breed?");
@@ -4338,7 +4339,7 @@ public final class AutoChatGame extends Module {
         addTrivia(list, new String[] { "Makes awkward potions" },
                 "What does a nether wart do in brewing?");
         addRecipe(list, "1 blaze rod", "blaze powder");
-        addTrivia(list, new String[] { "Craft blaze rods" },
+        addTrivia(list, new String[] { "Craft from blaze rods" },
                 "How do you get blaze powder?", "Where do you get blaze powder?");
 
         // Structures and biomes.
